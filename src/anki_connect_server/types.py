@@ -127,6 +127,18 @@ class ModelNameParams(_BaseParams):
     modelName: str = ""
 
 
+class ModelIdsParams(_BaseParams):
+    """For findModelsById."""
+
+    modelIds: list[int]
+
+
+class ModelNamesParams(_BaseParams):
+    """For findModelsByName."""
+
+    modelNames: list[str]
+
+
 class CreateModelParams(_BaseParams):
     modelName: str = ""
     inOrderFields: list[str] = Field(default_factory=list)
@@ -222,6 +234,9 @@ class NoteFieldUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: int
     fields: dict[str, str] = Field(default_factory=dict)
+    audio: Any = None
+    video: Any = None
+    picture: Any = None
 
 
 class AddNoteParams(_BaseParams):
@@ -237,22 +252,54 @@ class UpdateNoteFieldsParams(_BaseParams):
 
 
 class NoteUpdate(_BaseParams):
-    """The note object of updateNote: id plus optional fields and/or tags."""
+    """The note object of updateNote: id plus optional fields and/or tags.
+
+    Omitted (or null) tags keep the note's tags; an empty list clears them.
+    """
 
     model_config = ConfigDict(extra="forbid")
     id: int
     fields: dict[str, str] = Field(default_factory=dict)
-    tags: list[str] = Field(default_factory=list)
+    tags: list[str] | None = None
+    audio: Any = None
+    video: Any = None
+    picture: Any = None
 
 
 class UpdateNoteParams(_BaseParams):
     note: NoteUpdate
 
 
+class NoteModelUpdate(BaseModel):
+    """The note object of updateNoteModel.
+
+    Unknown keys are ignored here, unlike in the other params: clients send
+    their whole note object (Yanki includes deckName and noteId), as upstream
+    allows. Omitted (or null) tags clear the note's tags, also like upstream.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+    id: int
+    modelName: str
+    fields: dict[str, str]
+    tags: list[str] | None = None
+
+
+class UpdateNoteModelParams(_BaseParams):
+    note: NoteModelUpdate
+
+
 class NotesIdsParams(_BaseParams):
     """Shared by actions keyed on a list of note ids."""
 
     notes: list[int] = Field(default_factory=list)
+
+
+class NotesInfoParams(_BaseParams):
+    """For notesInfo: note ids, or a search query that takes precedence."""
+
+    notes: list[int] | None = None
+    query: str | None = None
 
 
 class AddTagsParams(_BaseParams):
@@ -297,6 +344,20 @@ class CardsIdsParams(_BaseParams):
     """Shared by actions keyed on a list of card ids."""
 
     cards: list[int] = Field(default_factory=list)
+
+
+class CardsInfoParams(_BaseParams):
+    """For cardsInfo: card ids, optionally limited to some of the reply's keys."""
+
+    cards: list[int] = Field(default_factory=list)
+    fields: list[str] | None = None
+
+
+class SetDueDateParams(_BaseParams):
+    """For setDueDate; days uses Anki's syntax ("0", "1!", "3-7")."""
+
+    cards: list[int]
+    days: str | int
 
 
 class SuspendedParams(_BaseParams):
@@ -378,6 +439,8 @@ class StoreMediaFileParams(_BaseParams):
     data: str = ""
     url: str = ""
     path: str = ""
+    skipHash: str | None = None
+    deleteExisting: bool = True
 
 
 class FilenameParams(_BaseParams):

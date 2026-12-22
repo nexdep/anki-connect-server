@@ -65,7 +65,7 @@ class TestMCPWrapper:
         from anki_connect_server.mcp_server import create_deck, delete_decks
 
         create_deck("ToDeleteMCP")
-        result = delete_decks(["ToDeleteMCP"])
+        result = delete_decks(["ToDeleteMCP"], cards_too=True)
         assert result is True
 
     def test_get_model_names(self):
@@ -392,3 +392,19 @@ class TestMCPWrapper:
 
         result = retrieve_media_file("nonexistent_mcp.txt")
         assert result is None
+
+    def test_add_note_duplicate(self):
+        """add_note refuses duplicates unless allow_duplicate is set."""
+        from anki_connect_server.mcp_server import add_note
+
+        fields = {"Front": "twice", "Back": "b"}
+        add_note("Default", "Basic", fields)
+        with pytest.raises(ValueError, match="duplicate"):
+            add_note("Default", "Basic", fields)
+        assert add_note("Default", "Basic", fields, allow_duplicate=True) > 0
+
+    def test_get_deck_config_missing_deck(self):
+        """get_deck_config returns an empty object for a missing deck."""
+        from anki_connect_server.mcp_server import get_deck_config
+
+        assert get_deck_config("NoSuchDeck") == {}

@@ -188,6 +188,17 @@ curl -X POST http://localhost:8765/api \
 
 Then reference the stored file in a note field with `[sound:sky_us.ogg]`.
 
+#### Sync Markdown Notes with Yanki
+
+[Yanki](https://github.com/kitschpatrol/yanki) works against this server without Anki desktop:
+
+```bash
+yanki sync ./notes --anki-connect http://localhost:8765
+```
+
+If the notes were synced before, pass the same `--namespace` as then. Yanki recreates
+notes under a new namespace, without their review history; check with `--dry-run` first.
+
 #### Sync with AnkiWeb
 
 > **Protect unsynced local changes:** Set
@@ -232,6 +243,7 @@ curl -X POST http://localhost:8765/api \
 - `syncMedia` - Sync media only (bidirectional; runs independently of collection sync)
 - `apiReflect` - Introspect the supported actions (scopes: ["actions"])
 - `reloadCollection` - No-op on a headless server (anki's reset is deprecated and does nothing)
+- `guiCheckDatabase` - Run Anki's database check and repair; always returns `true`, repairs are logged (the only `gui*` action that works headless)
 - `requestPermission` - Always granted (headless; no GUI prompt or CORS allowlist)
 - `multi` - Execute multiple actions (each entry replies per its own `version`, like upstream: failures always `{"result": null, "error": "..."}`; successes are the bare value for version ≤ 4, or `{"result": ..., "error": null}` for version ≥ 5)
 - `importPackage` - Import `.apkg` file
@@ -242,7 +254,7 @@ curl -X POST http://localhost:8765/api \
 - `deckNamesAndIds` - Get deck names with IDs
 - `deckNameFromId` - Get a deck name from its ID
 - `createDeck` - Create a new deck
-- `deleteDecks` - Delete decks
+- `deleteDecks` - Delete decks with their subdecks and cards (`cardsToo` must be `true`, as Anki cannot keep the cards)
 - `changeDeck` - Move cards to different deck
 - `getDecks` - Get decks for cards
 - `getDeckConfig` - Get deck configuration
@@ -255,12 +267,14 @@ curl -X POST http://localhost:8765/api \
 - `modelNames` - Get all model names
 - `modelNamesAndIds` - Get model names with IDs
 - `modelNameFromId` - Get a model name from its ID
+- `findModelsById` - Get full model definitions from their IDs
+- `findModelsByName` - Get full model definitions from their names
 - `modelFieldNames` - Get field names for model
-- `modelFieldsOnTemplates` - Get fields used in templates
+- `modelFieldsOnTemplates` - Get the fields used on each template's question and answer (fields already on the question are left out of the answer)
 - `createModel` - Create a new note model (returns the created model, like upstream)
 - `modelTemplates` - Get card templates
 - `modelStyling` - Get CSS styling
-- `updateModelTemplates` - Update templates
+- `updateModelTemplates` - Update templates by name (templates and sides not given are kept)
 - `updateModelStyling` - Update CSS
 - `modelFieldAdd` - Add a field to a model (optionally positioned at an index)
 - `modelFieldRemove` - Remove a field from a model (destroys that field's data in all notes)
@@ -278,15 +292,18 @@ curl -X POST http://localhost:8765/api \
 - `findAndReplaceInModels` - Find and replace text in templates/CSS across models (empty modelName = all models; replacements that would leave a dangling field reference are refused with a validation error — unlike upstream, broken templates are never persisted)
 
 #### Notes
-- `addNote` - Add a single note
-- `addNotes` - Add multiple notes
+- `addNote` - Add a single note, with optional `audio`/`video`/`picture` attachments (the deck and model must exist; duplicates are refused unless `options.allowDuplicate` is `true`)
+- `addNotes` - Add multiple notes, or none if any of them fails
 - `canAddNote` - Check if a single note can be added
+- `canAddNoteWithErrorDetail` - Check if a single note can be added, with the error
 - `canAddNotes` - Check if notes can be added
 - `canAddNotesWithErrorDetail` - Check whether notes can be added, with per-note error details
 - `updateNoteFields` - Update note fields
-- `updateNote` - Update note fields and/or tags in one call
+- `updateNote` - Update note fields and/or tags in one call (an empty tag list clears the tags)
+- `updateNoteModel` - Change a note's model, replacing its fields and tags (omitted tags are cleared). Cards keep their scheduling and are matched to the new templates by position; unlike in Anki desktop, this does not force a full sync
 - `findNotes` - Search for notes
-- `notesInfo` - Get note details
+- `notesInfo` - Get note details for `notes` or a `query`, including `cards` and `mod` (a missing note yields `{}`; upstream's `profile` is not returned)
+- `notesModTime` - Get note modification timestamps
 - `deleteNotes` - Delete notes
 - `removeEmptyNotes` - Remove unused note types (upstream parity: despite the name, removes note types with zero notes)
 - `addTags` - Add tags to notes
@@ -301,16 +318,17 @@ curl -X POST http://localhost:8765/api \
 #### Cards
 - `findCards` - Search for cards
 - `cardsToNotes` - Get note IDs from card IDs
-- `cardsInfo` - Get card details (upstream's full shape: `factor` is the ease factor x10; `ease` is kept as a legacy alias)
+- `cardsInfo` - Get card details (upstream's full shape: `factor` is the ease factor x10; `ease` is kept as a legacy alias; a missing card yields `{}`; the optional `fields` list limits the reply to those keys)
 - `cardsModTime` - Get card modification timestamps
 - `suspend` - Suspend cards
 - `unsuspend` - Unsuspend cards
-- `areSuspended` - Check if cards are suspended
+- `areSuspended` - Check if cards are suspended (`null` for a missing card)
 - `suspended` - Check if a single card is suspended
-- `areDue` - Check if cards are due
-- `getIntervals` - Get card intervals
+- `areDue` - Check if cards are new or due
+- `getIntervals` - Get the latest review interval of cards, or all of them with `complete` (positive values are days, negative ones seconds; new cards yield `0`)
 - `answerCards` - Answer cards with a given ease (1=Again, 2=Hard, 3=Good, 4=Easy); returns a per-card success list; an invalid ease rejects the whole batch at validation time (upstream applies earlier answers first)
 - `forgetCards` - Reset cards back to new, clearing all scheduling state
+- `setDueDate` - Set due dates with Anki's syntax (`0` is today, `1!` tomorrow with the interval reset, `3-7` a day in that range)
 - `relearnCards` - Move cards into the relearning queue
 - `setEaseFactors` - Set card ease factors (10x the ease percentage, e.g. 3100 = 310%)
 - `getEaseFactors` - Get card ease factors (10x the ease percentage)
@@ -329,7 +347,7 @@ curl -X POST http://localhost:8765/api \
 #### Media
 - `getMediaDirPath` - Get media directory path
 - `getMediaFilesNames` - List media file names matching a glob pattern (patterns are confined to the media directory; absolute paths and `..` are rejected)
-- `storeMediaFile` - Store a media file (base64 `data`, `url`, or server-side `path`)
+- `storeMediaFile` - Store a media file (base64 `data`, `url`, or server-side `path`) and return its name. An existing file is replaced unless `deleteExisting` is `false`; nothing is stored if the content's MD5 equals `skipHash`
 - `retrieveMediaFile` - Retrieve a media file
 - `deleteMediaFile` - Delete a media file
 
@@ -338,8 +356,8 @@ curl -X POST http://localhost:8765/api \
 These upstream AnkiConnect actions require the Anki desktop GUI or profile
 manager and are intentionally not implemented:
 
-- `getProfiles`, `loadProfile` - multi-profile support is an Anki desktop concept; this server serves a single collection via `ANKICONNECT_COLLECTION_PATH`
-- `guiAddCards`, `guiAnswerCard`, `guiBrowse`, `guiCheckDatabase`, `guiCurrentCard`, `guiDeckBrowser`, `guiDeckOverview`, `guiDeckReview`, `guiEditNote`, `guiExitAnki`, `guiImportFile`, `guiReviewActive`, `guiSelectedNotes`, `guiShowAnswer`, `guiShowQuestion`, `guiStartCardTimer`, `guiUndo` - all `gui*` actions open or drive Anki desktop windows
+- `getProfiles`, `getActiveProfile`, `loadProfile` - multi-profile support is an Anki desktop concept; this server serves a single collection via `ANKICONNECT_COLLECTION_PATH`
+- `guiAddCards`, `guiAddNoteSetData`, `guiAnswerCard`, `guiBrowse`, `guiCurrentCard`, `guiDeckBrowser`, `guiDeckOverview`, `guiDeckReview`, `guiEditNote`, `guiExitAnki`, `guiImportFile`, `guiPlayAudio`, `guiReviewActive`, `guiSelectCard`, `guiSelectedNotes`, `guiSelectNote`, `guiShowAnswer`, `guiShowQuestion`, `guiStartCardTimer`, `guiUndo` - these `gui*` actions open or drive Anki desktop windows
 
 ## 🤖 MCP Server
 

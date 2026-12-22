@@ -27,7 +27,7 @@ from anki_client import Client, check, die, record, summary
 DEFAULT_README = str(Path(__file__).resolve().parent.parent / "README.md")
 
 EXPECTED_RP = {"permission": "granted", "requireApikey": False, "version": 6}
-EXPECTED_COUNT = 94  # 91 upstream + canAddNotesWithErrorDetail + syncMedia + syncStatus
+EXPECTED_COUNT = 101  # 99 upstream + syncMedia + syncStatus
 REQUIRED_MEMBERS = [
     "answerCards",
     "apiReflect",
@@ -174,10 +174,11 @@ def main() -> int:
 
     # ------------------------------------------------ MT-01 apiReflect happy
     # Spec: MT-01 — apiReflect happy {scopes:["actions"], actions:null} → {"scopes":["actions"],
-    #       "actions":[...all registered...]}. Count the actions — expected 94 (91 upstream +
-    #       canAddNotesWithErrorDetail + syncMedia + syncStatus). Record the count. Assert members:
+    #       "actions":[...all registered...]}. Count the actions — expected 101 (99 upstream +
+    #       syncMedia + syncStatus). Record the count. Assert members:
     #       answerCards, apiReflect, reloadCollection, requestPermission, insertReviews,
-    #       findAndReplaceInModels, version, multi. Assert NO gui* members and no getProfiles/loadProfile.
+    #       findAndReplaceInModels, version, multi. Assert no getProfiles/loadProfile
+    #       and no gui* members other than guiCheckDatabase, which works headless.
     params = {"scopes": ["actions"], "actions": None}
     status, body = req("apiReflect", params)
     result = body.get("result") if isinstance(body, dict) else None
@@ -201,7 +202,7 @@ def main() -> int:
     )
     missing = [m for m in REQUIRED_MEMBERS if m not in actions]
     check("MT-01", not missing, f"required members missing: {missing} (count={len(actions)})")
-    gui = [a for a in actions if a.startswith("gui")]
+    gui = [a for a in actions if a.startswith("gui") and a != "guiCheckDatabase"]
     check("MT-01", not gui, f"gui* members present: {gui}")
     banned = [a for a in ("getProfiles", "loadProfile") if a in actions]
     check("MT-01", not banned, f"headless-excluded members present: {banned}")

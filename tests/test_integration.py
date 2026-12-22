@@ -52,7 +52,7 @@ class TestAnkiWrapperIntegration:
     def test_delete_deck(self, anki_wrapper):
         """Test deleting a deck."""
         anki_wrapper.create_deck("ToDelete")
-        anki_wrapper.delete_decks(["ToDelete"])
+        anki_wrapper.delete_decks(["ToDelete"], cards_too=True)
 
         decks = anki_wrapper.deck_names()
         assert "ToDelete" not in decks

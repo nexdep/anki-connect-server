@@ -1,8 +1,8 @@
 """Tests for API handlers using real AnkiWrapper."""
 
 import base64
-import time
-from typing import cast
+import hashlib
+from typing import Any, cast
 
 import pytest
 from anki.cards import CardId
@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from anki_connect_server.anki_wrapper import AnkiWrapper
 from anki_connect_server.handlers import (
     API_VERSION,
+    dispatch,
     handle_add_note,
     handle_add_notes,
     handle_add_tags,
@@ -98,6 +99,7 @@ from anki_connect_server.types import (
     CardAnswer,
     CardReviewsParams,
     CardsIdsParams,
+    CardsInfoParams,
     ChangeDeckParams,
     CreateDeckParams,
     CredentialsParams,
@@ -115,6 +117,8 @@ from anki_connect_server.types import (
     GetMediaFilesNamesParams,
     GetNoteTagsParams,
     InsertReviewsParams,
+    JsonObject,
+    JsonValue,
     ModelFieldAddParams,
     ModelFieldRemoveParams,
     ModelFieldRenameParams,
@@ -132,6 +136,7 @@ from anki_connect_server.types import (
     NoteFieldUpdate,
     NoteInput,
     NotesIdsParams,
+    NotesInfoParams,
     ReplaceTagsInAllNotesParams,
     ReplaceTagsParams,
     SetEaseFactorsParams,
@@ -150,6 +155,11 @@ def _note(
         "modelName": model,
         "fields": {"Front": front, "Back": back},
     }
+
+
+async def _call(wrapper: AnkiWrapper, action: str, params: dict[str, Any]) -> Any:
+    """dispatch() for params built from typed values, which JsonObject refuses."""
+    return await dispatch(action, params, wrapper)
 
 
 def _test_model(wrapper: AnkiWrapper, name: str = "M5Model") -> str:
@@ -258,7 +268,9 @@ class TestMiscHandlers:
     async def test_handle_delete_decks(self, anki_wrapper):
         """Test deleteDecks handler."""
         anki_wrapper.create_deck("ToDelete")
-        await handle_delete_decks(anki_wrapper, DeleteDecksParams(decks=["ToDelete"]))
+        await handle_delete_decks(
+            anki_wrapper, DeleteDecksParams(decks=["ToDelete"], cardsToo=True)
+        )
         assert "ToDelete" not in anki_wrapper.deck_names()
 
     @pytest.mark.asyncio
@@ -281,6 +293,104 @@ class TestMiscHandlers:
         anki_wrapper.add_note(_note())
         card_id = anki_wrapper.find_cards("Test")[0]
         await handle_change_deck(anki_wrapper, ChangeDeckParams(cards=[card_id], deck="Target"))
+
+    @pytest.mark.asyncio
+    async def test_delete_decks_only_deletes_the_named_deck(self, anki_wrapper):
+        """deleteDecks must not treat "_" as a search wildcard or split on spaces."""
+        for deck in ("A_B", "AxB", "My Deck", "Deck"):
+            anki_wrapper.create_deck(deck)
+            anki_wrapper.add_note(_note(deck=deck, front=deck))
+
+        await _call(anki_wrapper, "deleteDecks", {"decks": ["A_B", "My Deck"], "cardsToo": True})
+
+        assert anki_wrapper.deck_names() == ["AxB", "Deck", "Default"]
+        fronts = [
+            note["fields"]["Front"]["value"]
+            for note in anki_wrapper.notes_info(anki_wrapper.find_notes(""))
+        ]
+        assert fronts == ["AxB", "Deck"]
+
+    @pytest.mark.asyncio
+    async def test_delete_decks_requires_cards_too(self, anki_wrapper):
+        """deleteDecks without cardsToo is refused and deletes nothing."""
+        anki_wrapper.create_deck("Kept")
+        with pytest.raises(ValueError, match="without deleting cards"):
+            await dispatch("deleteDecks", {"decks": ["Kept"]}, anki_wrapper)
+        assert "Kept" in anki_wrapper.deck_names()
+
+    @pytest.mark.asyncio
+    async def test_get_decks_missing_card_raises(self, anki_wrapper):
+        """getDecks reports a missing card as a client error."""
+        with pytest.raises(ValueError, match="Card was not found: 1"):
+            await dispatch("getDecks", {"cards": [1]}, anki_wrapper)
+
+    @pytest.mark.asyncio
+    async def test_deck_config_lifecycle(self, anki_wrapper):
+        """Options groups can be cloned, assigned, saved and removed."""
+        anki_wrapper.create_deck("Configured")
+        config_id = await _call(anki_wrapper, "cloneDeckConfigId", {"name": "Mine"})
+        assert isinstance(config_id, int)
+
+        params = {"decks": ["Configured"], "configId": config_id}
+        assert await _call(anki_wrapper, "setDeckConfigId", params) is True
+        config = await _call(anki_wrapper, "getDeckConfig", {"deck": "Configured"})
+        assert (config["id"], config["name"]) == (config_id, "Mine")
+
+        config["new"]["perDay"] = 3
+        assert await _call(anki_wrapper, "saveDeckConfig", {"config": config}) is True
+        assert anki_wrapper.get_deck_config("Configured")["new"]["perDay"] == 3
+
+        assert await _call(anki_wrapper, "removeDeckConfigId", {"configId": config_id}) is True
+        assert anki_wrapper.get_deck_config("Configured")["id"] == 1
+
+    @pytest.mark.asyncio
+    async def test_deck_config_missing_returns_false(self, anki_wrapper):
+        """Unknown decks and options groups are reported as False (upstream parity)."""
+        requests: list[tuple[str, JsonObject]] = [
+            ("getDeckConfig", {"deck": "Nope"}),
+            ("cloneDeckConfigId", {"name": "X", "cloneFrom": 99}),
+            ("setDeckConfigId", {"decks": ["Default"], "configId": 99}),
+            ("setDeckConfigId", {"decks": ["Nope"], "configId": 1}),
+            ("removeDeckConfigId", {"configId": 1}),
+            ("removeDeckConfigId", {"configId": 99}),
+            ("saveDeckConfig", {"config": {"id": 99}}),
+        ]
+        for action, params in requests:
+            assert await dispatch(action, params, anki_wrapper) is False, (action, params)
+
+    @pytest.mark.asyncio
+    async def test_gui_check_database(self, anki_wrapper, caplog):
+        """guiCheckDatabase repairs the collection and always returns True."""
+        assert await dispatch("guiCheckDatabase", {}, anki_wrapper) is True
+        assert "repaired" not in caplog.text
+
+        note_id = anki_wrapper.add_note(_note())
+        anki_wrapper.col.db.execute("update cards set ord = 5 where nid = ?", note_id)
+        assert await dispatch("guiCheckDatabase", {}, anki_wrapper) is True
+        assert "repaired" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_package_round_trip(self, anki_wrapper, tmp_path):
+        """exportPackage writes a deck that importPackage restores."""
+        anki_wrapper.create_deck("Packed")
+        note_id = anki_wrapper.add_note(_note(deck="Packed", front="in the package"))
+        path = str(tmp_path / "packed.apkg")
+        params: JsonObject = {"deck": "Packed", "path": path}
+        assert await dispatch("exportPackage", params, anki_wrapper) is True
+
+        anki_wrapper.delete_decks(["Packed"], cards_too=True)
+        assert await dispatch("importPackage", {"path": path}, anki_wrapper) is True
+        assert anki_wrapper.find_notes('deck:Packed "in the package"') == [note_id]
+
+    @pytest.mark.asyncio
+    async def test_package_errors(self, anki_wrapper, tmp_path):
+        """A missing deck exports False; a missing package is a client error."""
+        path = tmp_path / "none.apkg"
+        params: JsonObject = {"deck": "Nope", "path": str(path)}
+        assert await dispatch("exportPackage", params, anki_wrapper) is False
+        assert not path.exists()
+        with pytest.raises(ValueError, match="Cannot read package"):
+            await dispatch("importPackage", {"path": str(path)}, anki_wrapper)
 
 
 class TestModelHandlers:
@@ -341,18 +451,18 @@ class TestModelHandlers:
         front_fields, back_fields = result["Card 1"]
         assert isinstance(front_fields, list)
         assert isinstance(back_fields, list)
-        # The Basic front template references Front; the back template
-        # references FrontSide (Anki's built-in front-preview) and Back.
-        assert "Front" in front_fields
-        assert "Back" in back_fields
+        # The back template also references FrontSide, which is Anki's
+        # built-in front-preview and not a field.
+        assert front_fields == ["Front"]
+        assert back_fields == ["Back"]
 
     @pytest.mark.asyncio
     async def test_handle_model_fields_on_templates_unknown_model(self, anki_wrapper):
-        """modelFieldsOnTemplates for a nonexistent model returns {}."""
-        result = await handle_model_fields_on_templates(
-            anki_wrapper, ModelNameParams(modelName="NoSuchModel")
-        )
-        assert result == {}
+        """modelFieldsOnTemplates for a nonexistent model raises upstream's error."""
+        with pytest.raises(ValueError, match="model was not found: NoSuchModel"):
+            await handle_model_fields_on_templates(
+                anki_wrapper, ModelNameParams(modelName="NoSuchModel")
+            )
 
     @pytest.mark.asyncio
     async def test_handle_model_field_add(self, anki_wrapper):
@@ -718,6 +828,118 @@ class TestModelHandlers:
                 anki_wrapper, ModelFieldAddParams(modelName="NoSuchModel", fieldName="X")
             )
 
+    @pytest.mark.asyncio
+    async def test_create_model_cloze(self, anki_wrapper):
+        """createModel with isCloze creates a model that generates cloze cards."""
+        await dispatch(
+            "createModel",
+            {
+                "modelName": "MyCloze",
+                "inOrderFields": ["Text"],
+                "cardTemplates": [{"Front": "{{cloze:Text}}", "Back": "{{cloze:Text}}"}],
+                "isCloze": True,
+            },
+            anki_wrapper,
+        )
+        note_id = anki_wrapper.add_note(
+            {
+                "deckName": "Default",
+                "modelName": "MyCloze",
+                "fields": {"Text": "{{c1::one}} {{c2::two}}"},
+            }
+        )
+        assert len(anki_wrapper.find_cards(f"nid:{note_id}")) == 2
+
+    @pytest.mark.asyncio
+    async def test_create_model_rejects_invalid_input(self, anki_wrapper):
+        """createModel reports upstream's errors and adds nothing.
+
+        Yanki matches on "Model name already exists"; anki alone would add
+        the duplicate under another name.
+        """
+        template = {"Front": "{{F}}", "Back": "b"}
+        invalid: list[tuple[str, JsonObject]] = [
+            ("Model name already exists", {"modelName": "Basic"}),
+            ("at least one field", {"inOrderFields": []}),
+            ("at least one card", {"cardTemplates": []}),
+            ("Card template", {"cardTemplates": [{"Front": "no field", "Back": "b"}]}),
+        ]
+        names = anki_wrapper.model_names()
+        for message, override in invalid:
+            params: dict[str, Any] = {
+                "modelName": "New",
+                "inOrderFields": ["F"],
+                "cardTemplates": [template],
+                **override,
+            }
+            with pytest.raises(ValueError, match=message):
+                await _call(anki_wrapper, "createModel", params)
+        assert anki_wrapper.model_names() == names
+
+    @pytest.mark.asyncio
+    async def test_update_model_templates_by_name(self, anki_wrapper):
+        """updateModelTemplates changes only the named templates and given sides."""
+        before = anki_wrapper.model_templates("Basic (and reversed card)")
+        update: JsonObject = {
+            "Card 2": {"Front": "R: {{Back}}", "Back": ""},
+            "Nope": {"Front": "x"},
+        }
+        await dispatch(
+            "updateModelTemplates",
+            {"model": {"name": "Basic (and reversed card)", "templates": update}},
+            anki_wrapper,
+        )
+        assert anki_wrapper.model_templates("Basic (and reversed card)") == {
+            "Card 1": before["Card 1"],
+            "Card 2": {"Front": "R: {{Back}}", "Back": before["Card 2"]["Back"]},
+        }
+
+    @pytest.mark.asyncio
+    async def test_missing_model_raises(self, anki_wrapper):
+        """Actions on a missing model raise upstream's error, which Yanki matches on."""
+        requests: list[tuple[str, JsonObject]] = [
+            ("modelStyling", {"modelName": "Nope"}),
+            ("modelTemplates", {"modelName": "Nope"}),
+            ("modelFieldNames", {"modelName": "Nope"}),
+            ("updateModelStyling", {"model": {"name": "Nope", "css": ""}}),
+            ("updateModelTemplates", {"model": {"name": "Nope", "templates": {}}}),
+            ("findModelsByName", {"modelNames": ["Basic", "Nope"]}),
+        ]
+        for action, params in requests:
+            with pytest.raises(ValueError, match=r"^model was not found: Nope$"):
+                await dispatch(action, params, anki_wrapper)
+
+    @pytest.mark.asyncio
+    async def test_find_models(self, anki_wrapper):
+        """findModelsById/ByName return full model dicts in input order."""
+        by_name = await dispatch(
+            "findModelsByName", {"modelNames": ["Cloze", "Basic"]}, anki_wrapper
+        )
+        assert [model["name"] for model in by_name] == ["Cloze", "Basic"]
+        ids = [model["id"] for model in by_name]
+        assert await dispatch("findModelsById", {"modelIds": ids}, anki_wrapper) == by_name
+        with pytest.raises(ValueError, match="model was not found: 1"):
+            await dispatch("findModelsById", {"modelIds": [1]}, anki_wrapper)
+
+    @pytest.mark.asyncio
+    async def test_model_fields_on_templates_filters_and_conditionals(self, anki_wrapper):
+        """Filters and conditionals count as uses; answer-only fields come second."""
+        anki_wrapper.create_model(
+            "Fancy",
+            ["Q", "Hint", "A"],
+            [
+                {
+                    "Name": "Only",
+                    "Front": "{{text:Q}}{{#Hint}}{{hint:Hint}}{{/Hint}}",
+                    "Back": "{{FrontSide}}{{Q}}{{A}}{{Tags}}",
+                }
+            ],
+        )
+        result = await handle_model_fields_on_templates(
+            anki_wrapper, ModelNameParams(modelName="Fancy")
+        )
+        assert result == {"Only": [["Q", "Hint"], ["A"]]}
+
 
 class TestNoteHandlers:
     """Test note-related handlers."""
@@ -756,8 +978,6 @@ class TestNoteHandlers:
     @pytest.mark.asyncio
     async def test_handle_update_note_fields_and_tags(self, anki_wrapper):
         """updateNote patches fields and replaces tags in one call."""
-        from anki_connect_server.handlers import dispatch
-
         note_id = anki_wrapper.add_note(_note())
         assert note_id is not None
         await dispatch(
@@ -772,8 +992,6 @@ class TestNoteHandlers:
     @pytest.mark.asyncio
     async def test_handle_update_note_tags_only(self, anki_wrapper):
         """updateNote with only tags leaves fields untouched."""
-        from anki_connect_server.handlers import dispatch
-
         note_id = anki_wrapper.add_note(_note(front="Original"))
         assert note_id is not None
         anki_wrapper.add_tags([note_id], "old")
@@ -785,8 +1003,6 @@ class TestNoteHandlers:
     @pytest.mark.asyncio
     async def test_handle_update_note_fields_only(self, anki_wrapper):
         """updateNote with only fields leaves existing tags untouched."""
-        from anki_connect_server.handlers import dispatch
-
         note_id = anki_wrapper.add_note(_note())
         assert note_id is not None
         anki_wrapper.add_tags([note_id], "kept")
@@ -800,8 +1016,6 @@ class TestNoteHandlers:
     @pytest.mark.asyncio
     async def test_handle_update_note_requires_source(self, anki_wrapper):
         """updateNote without fields or tags raises a client-facing error."""
-        from anki_connect_server.handlers import dispatch
-
         note_id = anki_wrapper.add_note(_note())
         assert note_id is not None
         with pytest.raises(ValueError, match="requires 'fields' and/or 'tags'"):
@@ -810,8 +1024,6 @@ class TestNoteHandlers:
     @pytest.mark.asyncio
     async def test_handle_update_note_missing_note_raises(self, anki_wrapper):
         """updateNote for a nonexistent note id raises a client-facing error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError, match="not found"):
             await dispatch(
                 "updateNote",
@@ -1069,8 +1281,6 @@ class TestNoteHandlers:
     async def test_handle_find_notes_missing_query_raises(self, anki_wrapper):
         """findNotes without a query must raise -- otherwise Anki returns the
         entire collection, silently leaking every note id to the caller."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("findNotes", {}, anki_wrapper)
 
@@ -1078,9 +1288,12 @@ class TestNoteHandlers:
     async def test_handle_notes_info(self, anki_wrapper):
         """Test notesInfo handler."""
         note_id = anki_wrapper.add_note(_note())
-        result = await handle_notes_info(anki_wrapper, NotesIdsParams(notes=[note_id]))
+        result = await handle_notes_info(anki_wrapper, NotesInfoParams(notes=[note_id]))
         assert len(result) == 1
+        # Upstream's shape; Yanki reads cards to find each note's deck.
+        assert set(result[0]) == {"noteId", "modelName", "tags", "fields", "mod", "cards"}
         assert result[0]["noteId"] == note_id
+        assert result[0]["cards"] == anki_wrapper.find_cards(f"nid:{note_id}")
 
     @pytest.mark.asyncio
     async def test_handle_delete_notes(self, anki_wrapper):
@@ -1270,6 +1483,199 @@ class TestNoteHandlers:
                 anki_wrapper, UpdateNoteTagsParams(note=999999999, tags=["x"])
             )
 
+    @pytest.mark.asyncio
+    async def test_add_note_errors(self, anki_wrapper):
+        """addNote reports why a note was refused and adds nothing.
+
+        Yanki creates the missing model or deck when it gets these messages.
+        """
+        anki_wrapper.add_note(_note(front="taken"))
+        refused = [
+            ("^model was not found: Nope$", _note(model="Nope")),
+            ("^deck was not found: Nope$", _note(deck="Nope")),
+            ("^cannot create note because it is empty$", _note(front="")),
+            ("^cannot create note because it is a duplicate$", _note(front="taken")),
+        ]
+        for message, note in refused:
+            with pytest.raises(ValueError, match=message):
+                await _call(anki_wrapper, "addNote", {"note": note})
+        assert len(anki_wrapper.find_notes("")) == 1
+        assert "Nope" not in anki_wrapper.deck_names()
+
+        allowed = {**_note(front="taken"), "options": {"allowDuplicate": True}}
+        assert isinstance(await _call(anki_wrapper, "addNote", {"note": allowed}), int)
+
+    @pytest.mark.asyncio
+    async def test_add_note_field_names(self, anki_wrapper):
+        """Field names match case-insensitively; unknown ones are ignored."""
+        note = {**_note(), "fields": {"front": "f", "Back": "exact", "back": "b", "Nope": "x"}}
+        note_id = await _call(anki_wrapper, "addNote", {"note": note})
+        fields = anki_wrapper.notes_info([note_id])[0]["fields"]
+        assert {name: field["value"] for name, field in fields.items()} == {
+            "Front": "f",
+            "Back": "exact",
+        }
+
+    @pytest.mark.asyncio
+    async def test_add_notes_is_atomic(self, anki_wrapper):
+        """addNotes adds nothing if one note fails, including in-batch duplicates."""
+        notes = [_note(front="a"), _note(front="a"), _note(front="b"), _note(deck="Nope")]
+        with pytest.raises(ValueError, match=r"duplicate.*deck was not found: Nope"):
+            await _call(anki_wrapper, "addNotes", {"notes": notes})
+        assert anki_wrapper.find_notes("") == []
+
+    @pytest.mark.asyncio
+    async def test_can_add_note_with_error_detail(self, anki_wrapper):
+        """canAddNoteWithErrorDetail is the single-note form of the notes action."""
+        for deck, expected in (
+            ("Default", {"canAdd": True}),
+            ("Nope", {"canAdd": False, "error": "deck was not found: Nope"}),
+        ):
+            params: dict[str, Any] = {"note": {**_note(deck=deck)}}
+            assert await _call(anki_wrapper, "canAddNoteWithErrorDetail", params) == expected
+
+    @pytest.mark.asyncio
+    async def test_add_note_attachments(self, anki_wrapper):
+        """Attachments are stored and referenced at the end of their fields.
+
+        A picture alone makes the first field non-empty, and an attachment
+        that cannot be read leaves its error in the field (upstream parity).
+        """
+        data = base64.b64encode(b"x").decode()
+        note = {
+            **_note(front="", back="b"),
+            "picture": [{"filename": "p.png", "data": data, "fields": ["Front", "Back"]}],
+            "audio": {"filename": "a.mp3", "data": data, "fields": ["Back"]},
+            "video": [{"filename": "v.mp4", "path": "/nonexistent", "fields": ["Back"]}],
+        }
+        assert await _call(anki_wrapper, "canAddNote", {"note": note}) is True
+        assert anki_wrapper.get_media_files_names() == []
+
+        note_id = await _call(anki_wrapper, "addNote", {"note": note})
+        fields = anki_wrapper.notes_info([note_id])[0]["fields"]
+        assert fields["Front"]["value"] == '<img src="p.png">'
+        back = fields["Back"]["value"]
+        assert back.startswith("b[sound:a.mp3]Cannot read media file at /nonexistent")
+        assert back.endswith('<img src="p.png">')
+        assert sorted(anki_wrapper.get_media_files_names()) == ["a.mp3", "p.png"]
+
+    @pytest.mark.asyncio
+    async def test_update_note_fields_attachment(self, anki_wrapper):
+        """updateNoteFields appends attachments to fields it does not otherwise change."""
+        note_id = anki_wrapper.add_note(_note(back="b"))
+        audio = {"filename": "a.mp3", "data": "eA==", "fields": ["back"]}
+        await _call(anki_wrapper, "updateNoteFields", {"note": {"id": note_id, "audio": [audio]}})
+        fields = anki_wrapper.notes_info([note_id])[0]["fields"]
+        assert fields["Back"]["value"] == "b[sound:a.mp3]"
+
+    @pytest.mark.asyncio
+    async def test_update_note_tags_omitted_or_empty(self, anki_wrapper):
+        """updateNote keeps omitted tags and clears them with an empty list."""
+        note_id = anki_wrapper.add_note({**_note(), "tags": ["one"]})
+        await dispatch(
+            "updateNote", {"note": {"id": note_id, "fields": {"Front": "n"}}}, anki_wrapper
+        )
+        assert anki_wrapper.get_note_tags(note_id) == ["one"]
+        await dispatch("updateNote", {"note": {"id": note_id, "tags": []}}, anki_wrapper)
+        assert anki_wrapper.get_note_tags(note_id) == []
+
+    @pytest.mark.asyncio
+    async def test_notes_info_missing_and_query(self, anki_wrapper):
+        """notesInfo keeps input positions for missing notes and accepts a query."""
+        note_id = anki_wrapper.add_note(_note(front="queried"))
+        result = await dispatch("notesInfo", {"notes": [1, note_id]}, anki_wrapper)
+        assert result[0] == {}
+        assert await dispatch("notesInfo", {"query": "queried"}, anki_wrapper) == result[1:]
+        with pytest.raises(ValueError, match="Must provide either"):
+            await dispatch("notesInfo", {}, anki_wrapper)
+
+    @pytest.mark.asyncio
+    async def test_notes_mod_time(self, anki_wrapper):
+        """notesModTime returns the note's mod, or {} for a missing note."""
+        note_id = anki_wrapper.add_note(_note())
+        mod = anki_wrapper.col.get_note(note_id).mod
+        result = await dispatch("notesModTime", {"notes": [note_id, 1]}, anki_wrapper)
+        assert result == [{"noteId": note_id, "mod": mod}, {}]
+
+    @pytest.mark.asyncio
+    async def test_invalid_search_is_a_client_error(self, anki_wrapper):
+        """A search anki cannot parse is a client error, not a server fault."""
+        for action in ("findNotes", "findCards"):
+            with pytest.raises(ValueError, match="Invalid search"):
+                await dispatch(action, {"query": "deck:("}, anki_wrapper)
+
+    @pytest.mark.asyncio
+    async def test_update_note_model_keeps_scheduling(self, anki_wrapper):
+        """updateNoteModel keeps the note id and its card's review state.
+
+        The schema must stay unmodified: otherwise the next sync would be a
+        one-way full sync, which this server resolves by downloading.
+        """
+        note_id = anki_wrapper.add_note({**_note(front="old"), "tags": ["old"]})
+        card_id = anki_wrapper.find_cards(f"nid:{note_id}")[0]
+        anki_wrapper.set_due_date([card_id], "7!")
+        schema = anki_wrapper.col.db.scalar("select scm from col")
+
+        # Yanki sends its whole note object, hence the extra keys.
+        note = {
+            "id": note_id,
+            "noteId": note_id,
+            "deckName": "Default",
+            "modelName": "Cloze",
+            "fields": {"text": "{{c1::a}} {{c2::b}}", "Front": "ignored"},
+            "tags": ["new"],
+        }
+        assert await _call(anki_wrapper, "updateNoteModel", {"note": note}) is None
+
+        info = anki_wrapper.notes_info([note_id])[0]
+        assert info["modelName"] == "Cloze"
+        assert info["tags"] == ["new"]
+        assert info["fields"]["Text"]["value"] == "{{c1::a}} {{c2::b}}"
+        assert len(info["cards"]) == 2
+        assert info["cards"][0] == card_id
+        assert anki_wrapper.cards_info([card_id])[0]["interval"] == 7
+        assert anki_wrapper.col.db.scalar("select scm from col") == schema
+        assert anki_wrapper.col.fix_integrity()[1] is True
+
+    @pytest.mark.asyncio
+    async def test_update_note_model_removes_extra_cards(self, anki_wrapper):
+        """Cards beyond the new model's templates go, but never the last one."""
+        fields = {"Front": "f", "Back": "b"}
+        for only_second_card in (False, True):
+            note = _note(model="Basic (and reversed card)", front=f"n{only_second_card}")
+            note_id = anki_wrapper.add_note(note)
+            first, second = anki_wrapper.col.get_note(note_id).card_ids()
+            anki_wrapper.set_due_date([second], "7!")
+            if only_second_card:
+                anki_wrapper.col.db.execute("delete from cards where id = ?", first)
+
+            anki_wrapper.update_note_model(note_id, "Basic", fields, [])
+
+            info = anki_wrapper.notes_info([note_id])[0]
+            assert len(info["cards"]) == 1
+            assert anki_wrapper.cards_info(info["cards"])[0]["ord"] == 0
+        assert anki_wrapper.col.fix_integrity()[1] is True
+
+    @pytest.mark.asyncio
+    async def test_update_note_model_errors(self, anki_wrapper):
+        """updateNoteModel uses upstream's messages and changes nothing."""
+        note_id = anki_wrapper.add_note(_note())
+        refused: list[tuple[str, JsonObject]] = [
+            ("^Model 'Nope' not found$", {"modelName": "Nope"}),
+            ("^Note was not found: 1$", {"id": 1}),
+            ("Fields must be provided", {"fields": {}}),
+        ]
+        for message, override in refused:
+            note: JsonObject = {
+                "id": note_id,
+                "modelName": "Cloze",
+                "fields": {"Text": "x"},
+                **override,
+            }
+            with pytest.raises(ValueError, match=message):
+                await dispatch("updateNoteModel", {"note": note}, anki_wrapper)
+        assert anki_wrapper.notes_info([note_id])[0]["modelName"] == "Basic"
+
 
 class TestCardHandlers:
     """Test card-related handlers."""
@@ -1285,8 +1691,6 @@ class TestCardHandlers:
     async def test_handle_find_cards_missing_query_raises(self, anki_wrapper):
         """findCards without a query must raise -- otherwise Anki returns the
         entire collection, silently leaking every card id to the caller."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("findCards", {}, anki_wrapper)
 
@@ -1303,12 +1707,12 @@ class TestCardHandlers:
         """Test cardsInfo handler."""
         note_id = anki_wrapper.add_note(_note())
         card_ids = anki_wrapper.find_cards(f"nid:{note_id}")
-        result = await handle_cards_info(anki_wrapper, CardsIdsParams(cards=card_ids))
+        result = await handle_cards_info(anki_wrapper, CardsInfoParams(cards=card_ids))
         assert len(result) > 0
         # Upstream parity (E2E P3-1): the full card shape is exposed, with
         # `factor` as the ease factor's wire name and `ease` kept as a
         # legacy alias of the same value.
-        entry = result[0]
+        entry = cast(dict[str, Any], result[0])
         assert set(entry) == {
             "cardId",
             "fields",
@@ -1330,7 +1734,10 @@ class TestCardHandlers:
             "lapses",
             "left",
             "mod",
+            "nextReviews",
+            "flags",
         }
+        assert len(entry["nextReviews"]) == 4
         assert entry["note"] == note_id
         assert entry["factor"] == entry["ease"]
         assert isinstance(entry["factor"], int)
@@ -1410,7 +1817,7 @@ class TestCardHandlers:
     @pytest.mark.asyncio
     async def test_handle_suspended_missing_card_raises(self, anki_wrapper):
         """suspended for a nonexistent card id raises a client-facing error
-        (unlike areSuspended, which returns False)."""
+        (unlike areSuspended, which returns None)."""
         with pytest.raises(ValueError, match="Card was not found"):
             await handle_suspended(anki_wrapper, SuspendedParams(card=999999999))
 
@@ -1425,10 +1832,10 @@ class TestCardHandlers:
 
     @pytest.mark.asyncio
     async def test_handle_are_suspended_missing_card(self, anki_wrapper):
-        """areSuspended must return False for missing card IDs instead of crashing."""
+        """areSuspended returns None for missing card IDs (upstream parity)."""
         # A card ID that does not exist.
         result = await handle_are_suspended(anki_wrapper, CardsIdsParams(cards=[999999999]))
-        assert result == [False]
+        assert result == [None]
 
     @pytest.mark.asyncio
     async def test_handle_are_due(self, anki_wrapper):
@@ -1447,47 +1854,30 @@ class TestCardHandlers:
         assert len(result) == 1
 
     @pytest.mark.asyncio
-    async def test_handle_get_intervals_complete_last_interval_is_not_lapses(self, anki_wrapper):
-        """getIntervals complete=True must report last_interval as the previous interval
-        from the review log, not the lapse count (card.lapses)."""
-        note_id = anki_wrapper.add_note(_note(front="IntervalComplete"))
-        card_ids = anki_wrapper.find_cards(f"nid:{note_id}")
+    async def test_handle_get_intervals_reads_the_review_log(self, anki_wrapper):
+        """getIntervals reports the logged intervals in upstream's shape.
 
-        def _answer(rating: int) -> None:
-            card = anki_wrapper.col.get_card(CardId(card_ids[0]))
-            card.timer_started = time.time()
-            anki_wrapper.col.sched.answerCard(card, rating)
+        Learning steps are negative seconds, days are positive, new cards are
+        0 even with complete, and a missing card is None.
+        """
+        note_id = anki_wrapper.add_note(_note(front="Intervals"))
+        card_id = anki_wrapper.find_cards(f"nid:{note_id}")[0]
 
-        # Answer the card to generate a review log entry with a last_interval.
-        _answer(3)
-        result = await handle_get_intervals(
-            anki_wrapper, GetIntervalsParams(cards=card_ids, complete=True)
-        )
-        assert len(result) == 1
-        entry = result[0]
-        assert isinstance(entry, dict)
-        assert "last_interval" in entry
-        assert isinstance(entry["last_interval"], int)
+        async def intervals(complete: bool) -> list[Any]:
+            return await handle_get_intervals(
+                anki_wrapper, GetIntervalsParams(cards=[card_id, 999999999], complete=complete)
+            )
 
-        # Force a lapse by answering "Again" multiple times, then "Good".
-        # This builds review history where last_interval comes from the
-        # revlog, not card.lapses.
-        for _ in range(3):
-            _answer(1)
-        _answer(3)
+        assert await intervals(complete=True) == [0, None]
+        anki_wrapper.answer_cards([{"cardId": card_id, "ease": 1}])
+        anki_wrapper.answer_cards([{"cardId": card_id, "ease": 4}])
 
-        result = await handle_get_intervals(
-            anki_wrapper, GetIntervalsParams(cards=card_ids, complete=True)
-        )
-        entry = result[0]
-        assert isinstance(entry["last_interval"], int)
-        assert entry["last_interval"] >= 0
-        # The card has lapsed, so the underlying card.lapses > 0; if the
-        # code were still reading card.lapses it would report the lapse
-        # count here. The revlog-sourced last_interval is the previous
-        # interval, which for a learning card is a small number (often 0
-        # or 1). Assert it's present and an int -- the regression check
-        # is that the field exists and is sourced from the revlog.
+        history, missing = await intervals(complete=True)
+        assert missing is None
+        assert len(history) == 2
+        assert history[0] < 0
+        assert history[1] > 0
+        assert await intervals(complete=False) == [history[1], None]
 
     @pytest.mark.asyncio
     async def test_handle_answer_cards(self, anki_wrapper):
@@ -1675,6 +2065,66 @@ class TestCardHandlers:
         assert result is False
         card = anki_wrapper.col.get_card(CardId(card_ids[0]))
         assert card.due == 42  # nothing was applied
+
+    @pytest.mark.asyncio
+    async def test_are_due_follows_the_schedule(self, anki_wrapper):
+        """areDue is true for new and due cards, false for later and missing ones."""
+        cards: list[int] = []
+        for front in ("new", "today", "later"):
+            note_id = anki_wrapper.add_note(_note(front=front))
+            cards += anki_wrapper.find_cards(f"nid:{note_id}")
+        anki_wrapper.set_due_date([cards[1]], "0")
+        anki_wrapper.set_due_date([cards[2]], "5")
+        # A collection older than a day: `due` counts days since its creation.
+        anki_wrapper.col.db.execute("update col set crt = crt - 86400 * 10")
+        anki_wrapper.col.db.execute("update cards set due = due + 10 where type = 2")
+        anki_wrapper._reopen_collection()  # pyright: ignore[reportPrivateUsage]
+
+        result = await handle_are_due(anki_wrapper, CardsIdsParams(cards=[*cards, 999999999]))
+        assert result == [True, True, False, False]
+        assert await handle_are_due(anki_wrapper, CardsIdsParams(cards=[])) == []
+
+    @pytest.mark.asyncio
+    async def test_set_due_date(self, anki_wrapper):
+        """setDueDate accepts Anki's days syntax and ignores missing cards."""
+        note_id = anki_wrapper.add_note(_note())
+        card_id = anki_wrapper.find_cards(f"nid:{note_id}")[0]
+        for days, interval in (("3!", 3), (0, 3)):
+            params: JsonObject = {"cards": [card_id, 1], "days": days}
+            assert await dispatch("setDueDate", params, anki_wrapper) is True
+            assert anki_wrapper.col.get_card(CardId(card_id)).ivl == interval
+        with pytest.raises(ValueError, match="Invalid days: 'soon'"):
+            await dispatch("setDueDate", {"cards": [card_id], "days": "soon"}, anki_wrapper)
+
+    @pytest.mark.asyncio
+    async def test_cards_info_missing_and_fields(self, anki_wrapper):
+        """cardsInfo keeps input positions and can be limited to some keys."""
+        note_id = anki_wrapper.add_note(_note())
+        card_id = anki_wrapper.find_cards(f"nid:{note_id}")[0]
+        params: JsonObject = {"cards": [1, card_id], "fields": ["cardId", "queue", "nope"]}
+        result = await dispatch("cardsInfo", params, anki_wrapper)
+        assert result == [{}, {"cardId": card_id, "queue": 0}]
+
+    @pytest.mark.asyncio
+    async def test_cards_to_notes_order(self, anki_wrapper):
+        """cardsToNotes keeps input order, without duplicates or missing cards."""
+        first = anki_wrapper.add_note(_note(model="Basic (and reversed card)", front="1"))
+        second = anki_wrapper.add_note(_note(front="2"))
+        cards = anki_wrapper.find_cards(f"nid:{second}") + anki_wrapper.find_cards(f"nid:{first}")
+        result = await dispatch("cardsToNotes", {"cards": [*cards, 1]}, anki_wrapper)
+        assert result == [second, first]
+
+    @pytest.mark.asyncio
+    async def test_raw_scheduling_changes_are_synced(self, anki_wrapper):
+        """forgetCards/relearnCards mark the cards as changed, or sync skips them."""
+        note_id = anki_wrapper.add_note(_note())
+        card_id = anki_wrapper.find_cards(f"nid:{note_id}")[0]
+        for action in ("forgetCards", "relearnCards"):
+            anki_wrapper.col.db.execute("update cards set usn = 5, mod = 1")
+            await dispatch(action, {"cards": [card_id]}, anki_wrapper)
+            card = anki_wrapper.col.get_card(CardId(card_id))
+            assert card.usn == -1, action
+            assert card.mod > 1, action
 
 
 class TestStatsHandlers:
@@ -1940,11 +2390,11 @@ class TestMediaHandlers:
 
     @pytest.mark.asyncio
     async def test_handle_retrieve_media_file_not_found(self, anki_wrapper):
-        """Test retrieveMediaFile handler returns None for missing file."""
+        """Test retrieveMediaFile handler returns False for missing file."""
         result = await handle_retrieve_media_file(
             anki_wrapper, FilenameParams(filename="nonexistent.txt")
         )
-        assert result is None
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_handle_get_media_files_names_rejects_traversal(self, anki_wrapper):
@@ -1969,8 +2419,6 @@ class TestMediaHandlers:
     @pytest.mark.asyncio
     async def test_handle_store_media_file_via_data(self, anki_wrapper):
         """storeMediaFile with base64 data writes the decoded bytes."""
-        from anki_connect_server.handlers import dispatch
-
         payload = base64.b64encode(b"audio-bytes").decode()
         await dispatch("storeMediaFile", {"filename": "t.mp3", "data": payload}, anki_wrapper)
         assert anki_wrapper.retrieve_media_file("t.mp3") == payload
@@ -1978,8 +2426,6 @@ class TestMediaHandlers:
     @pytest.mark.asyncio
     async def test_handle_store_media_file_via_path(self, anki_wrapper, tmp_path):
         """storeMediaFile with a server-side path copies the file contents."""
-        from anki_connect_server.handlers import dispatch
-
         source = tmp_path / "source.mp3"
         source.write_bytes(b"local-file-bytes")
         await dispatch("storeMediaFile", {"filename": "t.mp3", "path": str(source)}, anki_wrapper)
@@ -1991,8 +2437,6 @@ class TestMediaHandlers:
     @pytest.mark.asyncio
     async def test_handle_store_media_file_via_url(self, anki_wrapper, httpserver):
         """storeMediaFile with a URL downloads and stores the payload."""
-        from anki_connect_server.handlers import dispatch
-
         httpserver.expect_request("/sky.mp3").respond_with_data(b"downloaded-bytes")
         download_url = httpserver.url_for("/sky.mp3")
         await dispatch("storeMediaFile", {"filename": "t.mp3", "url": download_url}, anki_wrapper)
@@ -2004,8 +2448,6 @@ class TestMediaHandlers:
     @pytest.mark.asyncio
     async def test_handle_store_media_file_bad_url_raises(self, anki_wrapper):
         """storeMediaFile with an unreachable URL raises a client-facing error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError, match="Cannot download media"):
             await dispatch(
                 "storeMediaFile",
@@ -2016,8 +2458,6 @@ class TestMediaHandlers:
     @pytest.mark.asyncio
     async def test_handle_store_media_file_missing_path_raises(self, anki_wrapper, tmp_path):
         """storeMediaFile with a nonexistent path raises a client-facing error."""
-        from anki_connect_server.handlers import dispatch
-
         missing = tmp_path / "missing.mp3"
         with pytest.raises(ValueError, match="Cannot read media file"):
             await dispatch(
@@ -2027,16 +2467,12 @@ class TestMediaHandlers:
     @pytest.mark.asyncio
     async def test_handle_store_media_file_requires_source(self, anki_wrapper):
         """storeMediaFile with no data/url/path raises a client-facing error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError, match="One of data, url or path is required"):
             await dispatch("storeMediaFile", {"filename": "t.mp3"}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_handle_store_media_file_data_takes_precedence(self, anki_wrapper, tmp_path):
         """When several sources are given, data wins (mirrors upstream)."""
-        from anki_connect_server.handlers import dispatch
-
         source = tmp_path / "source.mp3"
         source.write_bytes(b"path-bytes")
         await dispatch(
@@ -2050,6 +2486,38 @@ class TestMediaHandlers:
         )
         assert anki_wrapper.retrieve_media_file("t.mp3") == base64.b64encode(b"data-bytes").decode()
 
+    @pytest.mark.asyncio
+    async def test_store_media_file_replaces_or_renames(self, anki_wrapper):
+        """storeMediaFile returns the stored name and replaces unless told otherwise."""
+
+        async def store(content: bytes, **options: JsonValue) -> str | None:
+            data = base64.b64encode(content).decode()
+            params: JsonObject = {"filename": "dir/m.txt", "data": data, **options}
+            return await dispatch("storeMediaFile", params, anki_wrapper)
+
+        assert await store(b"one") == "m.txt"
+        assert await store(b"two") == "m.txt"
+        assert anki_wrapper.retrieve_media_file("m.txt") == base64.b64encode(b"two").decode()
+
+        renamed = await store(b"three", deleteExisting=False)
+        assert renamed is not None
+        assert renamed != "m.txt"
+        assert sorted(anki_wrapper.get_media_files_names()) == sorted(["m.txt", renamed])
+
+    @pytest.mark.asyncio
+    async def test_store_media_file_skip_hash(self, anki_wrapper):
+        """storeMediaFile stores nothing and returns None when skipHash matches."""
+        digest = hashlib.md5(b"one").hexdigest()  # noqa: S324
+        params: JsonObject = {"filename": "m.txt", "data": "b25l", "skipHash": digest}
+        assert await dispatch("storeMediaFile", params, anki_wrapper) is None
+        assert anki_wrapper.get_media_files_names() == []
+
+    @pytest.mark.asyncio
+    async def test_store_media_file_requires_a_filename(self, anki_wrapper):
+        """storeMediaFile refuses a name with nothing left after sanitizing."""
+        with pytest.raises(ValueError, match="valid filename"):
+            await dispatch("storeMediaFile", {"filename": "..", "data": "b25l"}, anki_wrapper)
+
 
 class TestSyncHandlers:
     """Test sync-related handlers (sync_status; sync/sync_media are covered
@@ -2059,7 +2527,6 @@ class TestSyncHandlers:
     async def test_handle_sync_status_missing_credentials_raises(self, anki_wrapper, monkeypatch):
         """syncStatus without credentials raises ValueError."""
         from anki_connect_server.config import get_config
-        from anki_connect_server.handlers import dispatch
 
         # Clear any credentials the cached config picked up from .env.
         cfg = get_config()
@@ -2233,56 +2700,42 @@ class TestValidationErrors:
     @pytest.mark.asyncio
     async def test_create_deck_missing_deck(self, anki_wrapper):
         """Test createDeck without deck param raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("createDeck", {}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_add_note_missing_note(self, anki_wrapper):
         """Test addNote without note param raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("addNote", {}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_add_note_invalid_note_type(self, anki_wrapper):
         """Test addNote with non-dict note raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("addNote", {"note": "not a dict"}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_add_notes_missing_notes(self, anki_wrapper):
         """Test addNotes without notes param raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("addNotes", {}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_add_notes_invalid_notes_type(self, anki_wrapper):
         """Test addNotes with non-list notes raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("addNotes", {"notes": "not a list"}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_update_note_fields_missing_note(self, anki_wrapper):
         """Test updateNoteFields without note param raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("updateNoteFields", {}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_update_note_fields_invalid_note_type(self, anki_wrapper):
         """Test updateNoteFields with non-dict note raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("updateNoteFields", {"note": 123}, anki_wrapper)
 
@@ -2291,8 +2744,6 @@ class TestValidationErrors:
         """updateNoteFields with a note dict that has no 'id' must raise, not
         silently succeed (the old code returned None and the client got 200 OK
         for an operation that did nothing)."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("updateNoteFields", {"note": {"fields": {"Front": "x"}}}, anki_wrapper)
 
@@ -2309,15 +2760,11 @@ class TestValidationErrors:
     @pytest.mark.asyncio
     async def test_can_add_notes_missing_notes(self, anki_wrapper):
         """Test canAddNotes without notes param raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("canAddNotes", {}, anki_wrapper)
 
     @pytest.mark.asyncio
     async def test_can_add_notes_with_error_detail_missing_notes(self, anki_wrapper):
         """Test canAddNotesWithErrorDetail without notes param raises error."""
-        from anki_connect_server.handlers import dispatch
-
         with pytest.raises(ValueError):
             await dispatch("canAddNotesWithErrorDetail", {}, anki_wrapper)

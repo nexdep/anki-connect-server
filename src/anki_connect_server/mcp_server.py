@@ -79,7 +79,8 @@ def create_deck(deck: str) -> int:
 
 @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT_WRITE)
 def delete_decks(decks: list[str], cards_too: bool = False) -> bool:
-    """Delete one or more decks. Set cardsToo to True to also delete cards."""
+    """Delete one or more decks with all their subdecks and cards. Anki cannot
+    keep the cards, so cards_too must be set to True to confirm."""
     get_anki_wrapper().delete_decks(decks, cards_too)
     return True
 
@@ -151,13 +152,23 @@ def model_reposition_field(model_name: str, field_name: str, index: int) -> bool
 
 @mcp.tool(annotations=ADDITIVE_WRITE)
 def add_note(
-    deck_name: str, model_name: str, fields: dict[str, str], tags: list[str] | None = None
-) -> int | None:
-    """Add a new note to the collection."""
+    deck_name: str,
+    model_name: str,
+    fields: dict[str, str],
+    tags: list[str] | None = None,
+    allow_duplicate: bool = False,
+) -> int:
+    """Add a new note to an existing deck and return its ID.
+
+    Fails if the deck or model doesn't exist, if the first field is empty, or
+    if another note of the model has the same first field. Set
+    allow_duplicate=True to add such a duplicate anyway.
+    """
     note: NoteInput = {
         "deckName": deck_name,
         "modelName": model_name,
         "fields": fields,
+        "options": {"allowDuplicate": allow_duplicate},
     }
     if tags:
         note["tags"] = tags
@@ -210,11 +221,11 @@ def update_note(
 ) -> bool:
     """Update the fields and/or tags of an existing note.
 
-    fields are patched onto the note; tags replace the existing set. Pass
-    at least one of the two. Get the note ID via find_notes / get_notes_info.
+    fields are patched onto the note; tags replace the existing set (an empty
+    list clears it). Pass at least one of the two. Get the note ID via find_notes / get_notes_info.
     """
     get_anki_wrapper().update_note(
-        cast(JsonObject, {"id": note_id, "fields": fields or {}, "tags": tags or []})
+        cast(JsonObject, {"id": note_id, "fields": fields or {}, "tags": tags})
     )
     return True
 
@@ -232,8 +243,8 @@ def unsuspend_cards(cards: list[int]) -> bool:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def are_suspended(cards: list[int]) -> list[bool]:
-    """Check if cards are suspended."""
+def are_suspended(cards: list[int]) -> list[bool | None]:
+    """Check if cards are suspended (null for a missing card)."""
     return get_anki_wrapper().are_suspended(cards)
 
 
@@ -245,7 +256,10 @@ def are_due(cards: list[int]) -> list[bool]:
 
 @mcp.tool(annotations=READ_ONLY)
 def get_card_intervals(cards: list[int], complete: bool = False) -> list[Any]:
-    """Get intervals for cards."""
+    """Get the latest review interval of each card, or all of them with complete.
+
+    Positive values are days, negative values seconds; new cards return 0.
+    """
     return get_anki_wrapper().get_intervals(cards, complete)
 
 
@@ -290,8 +304,8 @@ def cards_to_notes(cards: list[int]) -> list[int]:
 
 @mcp.tool(annotations=READ_ONLY)
 def get_deck_config(deck: str) -> JsonObject:
-    """Get deck configuration."""
-    return get_anki_wrapper().get_deck_config(deck)
+    """Get deck configuration (empty for a missing deck)."""
+    return get_anki_wrapper().get_deck_config(deck) or {}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -353,16 +367,15 @@ def delete_media_file(filename: str) -> bool:
 
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)
-def import_package(path: str) -> JsonObject:
+def import_package(path: str) -> bool:
     """Import an .apkg file."""
     return get_anki_wrapper().import_package(path)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)
 def export_package(deck: str, path: str, include_sched: bool = False) -> bool:
-    """Export a deck to an .apkg file."""
-    get_anki_wrapper().export_package(deck, path, include_sched)
-    return True
+    """Export a deck to an .apkg file. Returns False if the deck doesn't exist."""
+    return get_anki_wrapper().export_package(deck, path, include_sched)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_OPEN_WORLD_WRITE)

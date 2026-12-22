@@ -15,6 +15,7 @@ from anki_connect_server.types import (
     ApiReflectParams,
     CardReviewsParams,
     CardsIdsParams,
+    CardsInfoParams,
     ChangeDeckParams,
     CloneDeckConfigIdParams,
     CreateDeckParams,
@@ -48,7 +49,9 @@ from anki_connect_server.types import (
     ModelFieldSetFontParams,
     ModelFieldSetFontSizeParams,
     ModelIdParams,
+    ModelIdsParams,
     ModelNameParams,
+    ModelNamesParams,
     ModelStylingUpdateParams,
     ModelTemplateAddParams,
     ModelTemplateRemoveParams,
@@ -57,16 +60,19 @@ from anki_connect_server.types import (
     ModelTemplateUpdateParams,
     MultiParams,
     NotesIdsParams,
+    NotesInfoParams,
     RemoveDeckConfigIdParams,
     ReplaceTagsInAllNotesParams,
     ReplaceTagsParams,
     SaveDeckConfigParams,
     SetDeckConfigIdParams,
+    SetDueDateParams,
     SetEaseFactorsParams,
     SetSpecificValueOfCardParams,
     StoreMediaFileParams,
     SuspendedParams,
     UpdateNoteFieldsParams,
+    UpdateNoteModelParams,
     UpdateNoteParams,
     UpdateNoteTagsParams,
 )
@@ -151,6 +157,11 @@ async def handle_request_permission(wrapper: AnkiWrapper, params: EmptyParams) -
     return await _run(wrapper.request_permission)
 
 
+async def handle_gui_check_database(wrapper: AnkiWrapper, params: EmptyParams) -> bool:
+    _ = params
+    return await _run(wrapper.check_database)
+
+
 async def handle_deck_names(wrapper: AnkiWrapper, params: EmptyParams) -> list[str]:
     _ = (wrapper, params)
     return await _run(wrapper.deck_names)
@@ -183,8 +194,12 @@ async def handle_deck_name_from_id(wrapper: AnkiWrapper, params: DeckIdParams) -
     return await _run(wrapper.deck_name_from_id, params.deckId)
 
 
-async def handle_get_deck_config(wrapper: AnkiWrapper, params: GetDeckConfigParams) -> JsonObject:
-    return await _run(wrapper.get_deck_config, params.deck)
+async def handle_get_deck_config(
+    wrapper: AnkiWrapper, params: GetDeckConfigParams
+) -> JsonObject | bool:
+    # Upstream's wire value for a missing deck is false, not null or {}.
+    config = await _run(wrapper.get_deck_config, params.deck)
+    return config if config is not None else False
 
 
 async def handle_save_deck_config(wrapper: AnkiWrapper, params: SaveDeckConfigParams) -> bool:
@@ -195,7 +210,9 @@ async def handle_set_deck_config_id(wrapper: AnkiWrapper, params: SetDeckConfigI
     return await _run(wrapper.set_deck_config_id, params.decks, params.configId)
 
 
-async def handle_clone_deck_config_id(wrapper: AnkiWrapper, params: CloneDeckConfigIdParams) -> int:
+async def handle_clone_deck_config_id(
+    wrapper: AnkiWrapper, params: CloneDeckConfigIdParams
+) -> int | bool:
     return await _run(wrapper.clone_deck_config_id, params.name, params.cloneFrom)
 
 
@@ -217,6 +234,18 @@ async def handle_model_names_and_ids(wrapper: AnkiWrapper, params: EmptyParams) 
 
 async def handle_model_name_from_id(wrapper: AnkiWrapper, params: ModelIdParams) -> str:
     return await _run(wrapper.model_name_from_id, params.modelId)
+
+
+async def handle_find_models_by_id(
+    wrapper: AnkiWrapper, params: ModelIdsParams
+) -> list[JsonObject]:
+    return await _run(wrapper.find_models_by_id, params.modelIds)
+
+
+async def handle_find_models_by_name(
+    wrapper: AnkiWrapper, params: ModelNamesParams
+) -> list[JsonObject]:
+    return await _run(wrapper.find_models_by_name, params.modelNames)
 
 
 async def handle_model_field_names(wrapper: AnkiWrapper, params: ModelNameParams) -> list[str]:
@@ -358,16 +387,22 @@ async def handle_find_and_replace_in_models(
     )
 
 
-async def handle_add_note(wrapper: AnkiWrapper, params: AddNoteParams) -> int | None:
+async def handle_add_note(wrapper: AnkiWrapper, params: AddNoteParams) -> int:
     return await _run(wrapper.add_note, params.note)
 
 
-async def handle_add_notes(wrapper: AnkiWrapper, params: AddNotesParams) -> list[int | None]:
+async def handle_add_notes(wrapper: AnkiWrapper, params: AddNotesParams) -> list[int]:
     return await _run(wrapper.add_notes, params.notes)
 
 
 async def handle_can_add_note(wrapper: AnkiWrapper, params: AddNoteParams) -> bool:
     return await _run(wrapper.can_add_note, params.note)
+
+
+async def handle_can_add_note_with_error_detail(
+    wrapper: AnkiWrapper, params: AddNoteParams
+) -> JsonObject:
+    return await _run(wrapper.can_add_note_with_error_detail, params.note)
 
 
 async def handle_can_add_notes(wrapper: AnkiWrapper, params: AddNotesParams) -> list[bool]:
@@ -386,6 +421,11 @@ async def handle_update_note_fields(wrapper: AnkiWrapper, params: UpdateNoteFiel
 
 async def handle_update_note(wrapper: AnkiWrapper, params: UpdateNoteParams) -> None:
     await _run(wrapper.update_note, params.note.model_dump())
+
+
+async def handle_update_note_model(wrapper: AnkiWrapper, params: UpdateNoteModelParams) -> None:
+    note = params.note
+    await _run(wrapper.update_note_model, note.id, note.modelName, note.fields, note.tags or [])
 
 
 async def handle_add_tags(wrapper: AnkiWrapper, params: AddTagsParams) -> None:
@@ -429,8 +469,18 @@ async def handle_find_notes(wrapper: AnkiWrapper, params: FindNotesParams) -> li
     return await _run(wrapper.find_notes, params.query)
 
 
-async def handle_notes_info(wrapper: AnkiWrapper, params: NotesIdsParams) -> list[JsonObject]:
-    return await _run(wrapper.notes_info, params.notes)
+async def handle_notes_info(wrapper: AnkiWrapper, params: NotesInfoParams) -> list[JsonObject]:
+    if params.query is not None:
+        notes = await _run(wrapper.find_notes, params.query)
+    elif params.notes is not None:
+        notes = params.notes
+    else:
+        raise ActionError('Must provide either "notes" or a "query"')
+    return await _run(wrapper.notes_info, notes)
+
+
+async def handle_notes_mod_time(wrapper: AnkiWrapper, params: NotesIdsParams) -> list[JsonObject]:
+    return await _run(wrapper.notes_mod_time, params.notes)
 
 
 async def handle_delete_notes(wrapper: AnkiWrapper, params: NotesIdsParams) -> None:
@@ -450,8 +500,8 @@ async def handle_cards_to_notes(wrapper: AnkiWrapper, params: CardsIdsParams) ->
     return await _run(wrapper.cards_to_notes, params.cards)
 
 
-async def handle_cards_info(wrapper: AnkiWrapper, params: CardsIdsParams) -> list[JsonObject]:
-    return await _run(wrapper.cards_info, params.cards)
+async def handle_cards_info(wrapper: AnkiWrapper, params: CardsInfoParams) -> list[JsonObject]:
+    return await _run(wrapper.cards_info, params.cards, params.fields)
 
 
 async def handle_cards_mod_time(wrapper: AnkiWrapper, params: CardsIdsParams) -> list[JsonObject]:
@@ -470,7 +520,7 @@ async def handle_suspended(wrapper: AnkiWrapper, params: SuspendedParams) -> boo
     return await _run(wrapper.suspended, params.card)
 
 
-async def handle_are_suspended(wrapper: AnkiWrapper, params: CardsIdsParams) -> list[bool]:
+async def handle_are_suspended(wrapper: AnkiWrapper, params: CardsIdsParams) -> list[bool | None]:
     return await _run(wrapper.are_suspended, params.cards)
 
 
@@ -488,6 +538,10 @@ async def handle_answer_cards(wrapper: AnkiWrapper, params: AnswerCardsParams) -
 
 async def handle_forget_cards(wrapper: AnkiWrapper, params: CardsIdsParams) -> None:
     await _run(wrapper.forget_cards, params.cards)
+
+
+async def handle_set_due_date(wrapper: AnkiWrapper, params: SetDueDateParams) -> bool:
+    return await _run(wrapper.set_due_date, params.cards, str(params.days))
 
 
 async def handle_relearn_cards(wrapper: AnkiWrapper, params: CardsIdsParams) -> None:
@@ -567,24 +621,34 @@ async def handle_get_media_files_names(
     return await _run(wrapper.get_media_files_names, params.pattern)
 
 
-async def handle_store_media_file(wrapper: AnkiWrapper, params: StoreMediaFileParams) -> None:
-    await _run(wrapper.store_media_file, params.filename, params.data, params.url, params.path)
+async def handle_store_media_file(wrapper: AnkiWrapper, params: StoreMediaFileParams) -> str | None:
+    return await _run(
+        wrapper.store_media_file,
+        params.filename,
+        params.data,
+        params.url,
+        params.path,
+        params.skipHash,
+        params.deleteExisting,
+    )
 
 
-async def handle_retrieve_media_file(wrapper: AnkiWrapper, params: FilenameParams) -> str | None:
-    return await _run(wrapper.retrieve_media_file, params.filename)
+async def handle_retrieve_media_file(wrapper: AnkiWrapper, params: FilenameParams) -> str | bool:
+    # Upstream's wire value for a missing file is false, not null.
+    data = await _run(wrapper.retrieve_media_file, params.filename)
+    return data if data is not None else False
 
 
 async def handle_delete_media_file(wrapper: AnkiWrapper, params: FilenameParams) -> None:
     await _run(wrapper.delete_media_file, params.filename)
 
 
-async def handle_import_package(wrapper: AnkiWrapper, params: ImportPackageParams) -> JsonObject:
+async def handle_import_package(wrapper: AnkiWrapper, params: ImportPackageParams) -> bool:
     return await _run(wrapper.import_package, params.path)
 
 
-async def handle_export_package(wrapper: AnkiWrapper, params: ExportPackageParams) -> None:
-    await _run(wrapper.export_package, params.deck, params.path, params.includeSched)
+async def handle_export_package(wrapper: AnkiWrapper, params: ExportPackageParams) -> bool:
+    return await _run(wrapper.export_package, params.deck, params.path, params.includeSched)
 
 
 async def handle_multi(wrapper: AnkiWrapper, params: MultiParams) -> list[Any]:
@@ -656,6 +720,7 @@ ACTION_HANDLERS: dict[str, tuple[type[BaseModel], Handler[Any]]] = {
     "apiReflect": (ApiReflectParams, handle_api_reflect),
     "reloadCollection": (EmptyParams, handle_reload_collection),
     "requestPermission": (EmptyParams, handle_request_permission),
+    "guiCheckDatabase": (EmptyParams, handle_gui_check_database),
     "deckNames": (EmptyParams, handle_deck_names),
     "deckNamesAndIds": (EmptyParams, handle_deck_names_and_ids),
     "deckNameFromId": (DeckIdParams, handle_deck_name_from_id),
@@ -671,6 +736,8 @@ ACTION_HANDLERS: dict[str, tuple[type[BaseModel], Handler[Any]]] = {
     "modelNames": (EmptyParams, handle_model_names),
     "modelNamesAndIds": (EmptyParams, handle_model_names_and_ids),
     "modelNameFromId": (ModelIdParams, handle_model_name_from_id),
+    "findModelsById": (ModelIdsParams, handle_find_models_by_id),
+    "findModelsByName": (ModelNamesParams, handle_find_models_by_name),
     "modelFieldNames": (ModelNameParams, handle_model_field_names),
     "modelFieldsOnTemplates": (ModelNameParams, handle_model_fields_on_templates),
     "createModel": (CreateModelParams, handle_create_model),
@@ -698,10 +765,12 @@ ACTION_HANDLERS: dict[str, tuple[type[BaseModel], Handler[Any]]] = {
     "addNote": (AddNoteParams, handle_add_note),
     "addNotes": (AddNotesParams, handle_add_notes),
     "canAddNote": (AddNoteParams, handle_can_add_note),
+    "canAddNoteWithErrorDetail": (AddNoteParams, handle_can_add_note_with_error_detail),
     "canAddNotes": (AddNotesParams, handle_can_add_notes),
     "canAddNotesWithErrorDetail": (AddNotesParams, handle_can_add_notes_with_error_detail),
     "updateNoteFields": (UpdateNoteFieldsParams, handle_update_note_fields),
     "updateNote": (UpdateNoteParams, handle_update_note),
+    "updateNoteModel": (UpdateNoteModelParams, handle_update_note_model),
     "addTags": (AddTagsParams, handle_add_tags),
     "removeTags": (AddTagsParams, handle_remove_tags),
     "getTags": (EmptyParams, handle_get_tags),
@@ -711,12 +780,13 @@ ACTION_HANDLERS: dict[str, tuple[type[BaseModel], Handler[Any]]] = {
     "getNoteTags": (GetNoteTagsParams, handle_get_note_tags),
     "updateNoteTags": (UpdateNoteTagsParams, handle_update_note_tags),
     "findNotes": (FindNotesParams, handle_find_notes),
-    "notesInfo": (NotesIdsParams, handle_notes_info),
+    "notesInfo": (NotesInfoParams, handle_notes_info),
+    "notesModTime": (NotesIdsParams, handle_notes_mod_time),
     "deleteNotes": (NotesIdsParams, handle_delete_notes),
     "removeEmptyNotes": (EmptyParams, handle_remove_empty_notes),
     "findCards": (FindCardsParams, handle_find_cards),
     "cardsToNotes": (CardsIdsParams, handle_cards_to_notes),
-    "cardsInfo": (CardsIdsParams, handle_cards_info),
+    "cardsInfo": (CardsInfoParams, handle_cards_info),
     "cardsModTime": (CardsIdsParams, handle_cards_mod_time),
     "suspend": (CardsIdsParams, handle_suspend),
     "unsuspend": (CardsIdsParams, handle_unsuspend),
@@ -726,6 +796,7 @@ ACTION_HANDLERS: dict[str, tuple[type[BaseModel], Handler[Any]]] = {
     "getIntervals": (GetIntervalsParams, handle_get_intervals),
     "answerCards": (AnswerCardsParams, handle_answer_cards),
     "forgetCards": (CardsIdsParams, handle_forget_cards),
+    "setDueDate": (SetDueDateParams, handle_set_due_date),
     "relearnCards": (CardsIdsParams, handle_relearn_cards),
     "setEaseFactors": (SetEaseFactorsParams, handle_set_ease_factors),
     "getEaseFactors": (CardsIdsParams, handle_get_ease_factors),

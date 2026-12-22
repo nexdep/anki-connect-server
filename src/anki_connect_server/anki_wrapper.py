@@ -5,6 +5,7 @@
 import base64
 import glob
 import hashlib
+import html
 import logging
 import os
 import re
@@ -15,11 +16,19 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from anki.collection import Collection, StripHtmlMode
+from anki.collection import (
+    Collection,
+    DeckIdLimit,
+    ExportAnkiPackageOptions,
+    ImportAnkiPackageOptions,
+    ImportAnkiPackageRequest,
+    StripHtmlMode,
+)
 from anki.cards import CardId
-from anki.consts import CARD_TYPE_RELEARNING, QUEUE_TYPE_LRN
+from anki.consts import CARD_TYPE_NEW, CARD_TYPE_RELEARNING, MODEL_CLOZE, QUEUE_TYPE_LRN
 from anki.decks import DeckConfigDict, DeckConfigId, DeckId, DeckTreeNode
-from anki.errors import CardTypeError, NotFoundError
+from anki.errors import CardTypeError, InvalidInput, NotFoundError, SearchError
+from anki.lang import without_unicode_isolation
 from anki.models import FieldDict, NotetypeDict, NotetypeId, TemplateDict
 from anki.notes import Note, NoteId
 from anki.sync_pb2 import MediaSyncStatusResponse, SyncCollectionResponse
@@ -436,6 +445,18 @@ class AnkiWrapper:
         # since handlers.py imports this module.
         return cast(JsonObject, {"permission": "granted", "requireApikey": False, "version": 6})
 
+    def check_database(self) -> bool:
+        """Run Anki's database check and repair (guiCheckDatabase).
+
+        The one gui* action with a headless equivalent: sync clients call it
+        to repair a collection. Upstream replies True once the check is
+        accepted, whatever it finds, so repairs are only logged.
+        """
+        report, ok = self.col.fix_integrity()
+        if not ok:
+            logger.warning("Database check repaired the collection: %s", report)
+        return True
+
     def deck_names(self) -> list[str]:
         decks = self.col.decks.all_names_and_ids()
         return [d.name for d in decks]
@@ -459,56 +480,89 @@ class AnkiWrapper:
         return int(cast(int, self.col.decks.id(deck)))
 
     def delete_decks(self, decks: list[str], cards_too: bool = False) -> None:
+        """Delete decks with their subdecks and cards; missing decks are ignored.
+
+        Anki cannot delete a deck without its cards, so upstream refuses the
+        call unless cards_too is set. decks.remove() deletes the cards itself:
+        looking them up with a "deck:<name>" search would let "_" and "*" in
+        a deck name act as wildcards and delete notes from other decks.
+        """
+        if not cards_too:
+            raise ValueError(
+                "Since Anki 2.1.28 it's not possible to delete decks without deleting cards as well"
+            )
         for deck in decks:
             deck_id = self.col.decks.id_for_name(deck)
             if deck_id:
-                if cards_too:
-                    card_ids = self.col.find_cards(f"deck:{deck}")
-                    if card_ids:
-                        note_ids = [NoteId(n) for n in self.cards_to_notes(list(card_ids))]
-                        self.col.remove_notes(note_ids)
                 self.col.decks.remove([deck_id])
 
     def get_decks(self, cards: list[int]) -> dict[str, list[int]]:
         result: dict[str, list[int]] = {}
         for card_id in cards:
-            card = self.col.get_card(CardId(card_id))
-            if card:
-                deck_name = self.col.decks.name(card.did)
-                if deck_name not in result:
-                    result[deck_name] = []
-                result[deck_name].append(card_id)
+            try:
+                card = self.col.get_card(CardId(card_id))
+            except NotFoundError as e:
+                raise ValueError(f"Card was not found: {card_id}") from e
+            deck_name = self.col.decks.name(card.did)
+            if deck_name not in result:
+                result[deck_name] = []
+            result[deck_name].append(card_id)
         return result
 
     def change_deck(self, cards: list[int], deck: str) -> None:
         deck_id = cast(DeckId, self.col.decks.id(deck))
         self.col.set_deck([CardId(c) for c in cards], deck_id)
 
-    def get_deck_config(self, deck: str) -> JsonObject:
+    def get_deck_config(self, deck: str) -> JsonObject | None:
+        """Get the options group of a deck, or None for a missing deck."""
         deck_id = self.col.decks.id_for_name(deck)
         if not deck_id:
-            return {}
+            return None
         return cast(JsonObject, self.col.decks.config_dict_for_deck_id(deck_id))
 
+    def _get_deck_config_by_id(self, config_id: int) -> DeckConfigDict | None:
+        """Get an options group by id, or None if it doesn't exist.
+
+        The id is compared because anki's get_config() falls back to the
+        default group for an unknown id.
+        """
+        config = self.col.decks.get_config(DeckConfigId(config_id))
+        return config if config is not None and config["id"] == config_id else None
+
     def save_deck_config(self, config: JsonObject) -> bool:
+        """Save an options group, returning False if it doesn't exist (upstream parity)."""
+        config_id = config.get("id")
+        if not isinstance(config_id, int) or self._get_deck_config_by_id(config_id) is None:
+            return False
         self.col.decks.update_config(cast(DeckConfigDict, config))
         return True
 
     def set_deck_config_id(self, decks: list[str], config_id: int) -> bool:
-        for deck in decks:
-            deck_id = self.col.decks.id_for_name(deck)
-            if deck_id:
-                deck_dict = self.col.decks.get(deck_id)
-                if deck_dict is not None:
-                    self.col.decks.set_config_id_for_deck_dict(deck_dict, DeckConfigId(config_id))
+        """Assign an options group to decks (upstream parity).
+
+        Returns False, changing nothing, if the group or any deck is missing.
+        """
+        if self._get_deck_config_by_id(config_id) is None:
+            return False
+        deck_dicts = [self.col.decks.by_name(deck) for deck in decks]
+        if any(deck is None for deck in deck_dicts):
+            return False
+        for deck_dict in deck_dicts:
+            if deck_dict is not None:
+                self.col.decks.set_config_id_for_deck_dict(deck_dict, DeckConfigId(config_id))
         return True
 
-    def clone_deck_config_id(self, name: str, clone_from: int) -> int:
-        return int(
-            self.col.decks.add_config_returning_id(name, cast(DeckConfigDict | None, clone_from))
-        )
+    def clone_deck_config_id(self, name: str, clone_from: int) -> int | bool:
+        """Clone an options group, returning its id or False if it doesn't exist."""
+        source = self._get_deck_config_by_id(clone_from)
+        if source is None:
+            return False
+        return int(self.col.decks.add_config_returning_id(name, source))
 
     def remove_deck_config_id(self, config_id: int) -> bool:
+        """Remove an options group; False for the default or a missing one."""
+        if config_id == 1 or self._get_deck_config_by_id(config_id) is None:
+            return False
         self.col.decks.remove_config(DeckConfigId(config_id))
         return True
 
@@ -530,6 +584,20 @@ class AnkiWrapper:
         if model is None:
             raise ValueError(f"model was not found: {model_id}")
         return cast(str, model["name"])
+
+    def find_models_by_id(self, model_ids: list[int]) -> list[JsonObject]:
+        """Get full model dicts by id, raising for a missing model (upstream parity)."""
+        result: list[JsonObject] = []
+        for model_id in model_ids:
+            model = self.col.models.get(NotetypeId(model_id))
+            if model is None:
+                raise ValueError(f"model was not found: {model_id}")
+            result.append(cast(JsonObject, dict(model)))
+        return result
+
+    def find_models_by_name(self, model_names: list[str]) -> list[JsonObject]:
+        """Get full model dicts by name, raising for a missing model (upstream parity)."""
+        return [cast(JsonObject, dict(self._get_model_or_raise(name))) for name in model_names]
 
     def _get_model_by_name(self, model_name: str) -> NotetypeDict | None:
         """Get model dict by name."""
@@ -580,28 +648,38 @@ class AnkiWrapper:
         raise ValueError(f"template was not found in {model['name']}: {template_name}")
 
     def model_field_names(self, model_name: str) -> list[str]:
-        model = self._get_model_by_name(model_name)
-        if not model:
-            return []
+        model = self._get_model_or_raise(model_name)
         return [cast(str, f["name"]) for f in self._model_fields(model)]
 
     def model_fields_on_templates(self, model_name: str) -> dict[str, list[list[str]]]:
-        model = self._get_model_by_name(model_name)
-        if not model:
-            return {}
+        """Get the fields used on each template's [question, answer] (upstream parity).
+
+        Fields already on the question are left out of the answer list.
+        """
+        model = self._get_model_or_raise(model_name)
+        names = [cast(str, f["name"]) for f in self._model_fields(model)]
         result: dict[str, list[list[str]]] = {}
         for tmpl in self._model_templates(model):
-            name = cast(str, tmpl.get("name", ""))
-            qfmt = cast(str, tmpl.get("qfmt", ""))
-            afmt = cast(str, tmpl.get("afmt", ""))
-            q_fields = self._extract_fields_from_template(qfmt)
-            a_fields = self._extract_fields_from_template(afmt)
-            result[name] = [q_fields, a_fields]
+            q_fields = self._extract_fields_from_template(cast(str, tmpl["qfmt"]), names)
+            a_fields = self._extract_fields_from_template(cast(str, tmpl["afmt"]), names)
+            result[cast(str, tmpl["name"])] = [
+                q_fields,
+                [name for name in a_fields if name not in q_fields],
+            ]
         return result
 
-    def _extract_fields_from_template(self, template: str) -> list[str]:
-        fields = re.findall(r"\{\{([^}]+)\}\}", template)
-        return [f for f in fields if not f.startswith("!")]
+    def _extract_fields_from_template(self, template: str, names: list[str]) -> list[str]:
+        """List the model fields a template refers to, in order of appearance.
+
+        Conditionals ({{#Field}}) and filters ({{cloze:Field}}) count as uses
+        of the field; anything else ({{FrontSide}}, {{Tags}}) is not a field.
+        """
+        fields: list[str] = []
+        for token in re.findall(r"\{\{([^}]+)\}\}", template):
+            name = token.strip().lstrip("#^/").rsplit(":", 1)[-1].strip()
+            if name in names and name not in fields:
+                fields.append(name)
+        return fields
 
     def _require_model(self, model_name: str) -> NotetypeDict:
         """Get model dict by name, raising ValueError if it doesn't exist."""
@@ -653,7 +731,20 @@ class AnkiWrapper:
         css: str = "",
         is_cloze: bool = False,
     ) -> JsonObject:
+        """Create a model, raising upstream's errors for invalid input.
+
+        The name is checked first because anki would otherwise silently add
+        the model under a different name ("Name-1a2b3").
+        """
+        if not in_order_fields:
+            raise ValueError("Must provide at least one field for inOrderFields")
+        if not card_templates:
+            raise ValueError("Must provide at least one card for cardTemplates")
+        if self._get_model_by_name(model_name) is not None:
+            raise ValueError("Model name already exists")
         notetype = self.col.models.new(model_name)
+        if is_cloze:
+            notetype["type"] = MODEL_CLOZE
         for field_name in in_order_fields:
             field = self.col.models.new_field(field_name)
             self.col.models.add_field(notetype, field)
@@ -667,15 +758,16 @@ class AnkiWrapper:
         if css:
             notetype["css"] = css
 
-        self.col.models.add(notetype)
+        try:
+            self.col.models.add(notetype)
+        except CardTypeError as e:
+            raise ValueError(str(e)) from e
         # Upstream returns the created model dict; clients use it to obtain
         # the new modelId without a modelNamesAndIds round-trip (E2E P2-8).
         return cast(JsonObject, dict(notetype))
 
     def model_templates(self, model_name: str) -> dict[str, dict[str, str]]:
-        model = self._get_model_by_name(model_name)
-        if not model:
-            return {}
+        model = self._get_model_or_raise(model_name)
         result: dict[str, dict[str, str]] = {}
         for tmpl in self._model_templates(model):
             name = cast(str, tmpl.get("name", ""))
@@ -686,40 +778,29 @@ class AnkiWrapper:
         return result
 
     def model_styling(self, model_name: str) -> JsonObject:
-        model = self._get_model_by_name(model_name)
-        if not model:
-            return {}
+        model = self._get_model_or_raise(model_name)
         return {"css": cast(str, model.get("css", ""))}
 
     def update_model_templates(self, model: JsonObject) -> None:
-        name = model.get("name")
-        if not isinstance(name, str):
-            return
-        notetype = self._get_model_by_name(name)
-        if not notetype:
-            return
-        templates = model.get("templates", {})
-        if isinstance(templates, dict):
-            for templates_update in templates.values():
-                if not isinstance(templates_update, dict):
-                    continue
-                for tmpl in self._model_templates(notetype):
-                    if "Front" in templates_update:
-                        tmpl["qfmt"] = cast(str, templates_update["Front"])
-                    if "Back" in templates_update:
-                        tmpl["afmt"] = cast(str, templates_update["Back"])
-        self.col.models.update(notetype)
+        """Update template sides by template name (upstream parity).
+
+        Templates and sides that are not mentioned keep their content;
+        unknown template names and empty sides are ignored.
+        """
+        notetype = self._get_model_or_raise(cast(str, model.get("name", "")))
+        templates = cast(dict[str, dict[str, str]], model.get("templates", {}))
+        for tmpl in self._model_templates(notetype):
+            update = templates.get(cast(str, tmpl["name"]), {})
+            if update.get("Front"):
+                tmpl["qfmt"] = update["Front"]
+            if update.get("Back"):
+                tmpl["afmt"] = update["Back"]
+        self._save_model(notetype)
 
     def update_model_styling(self, model: JsonObject) -> None:
-        name = model.get("name")
-        if not isinstance(name, str):
-            return
-        notetype = self._get_model_by_name(name)
-        if not notetype:
-            return
-        if "css" in model:
-            notetype["css"] = cast(str, model["css"])
-        self.col.models.update(notetype)
+        notetype = self._get_model_or_raise(cast(str, model.get("name", "")))
+        notetype["css"] = cast(str, model.get("css", notetype["css"]))
+        self._save_model(notetype)
 
     def model_field_add(self, model_name: str, field_name: str, index: int | None = None) -> None:
         """Add a field to a model, optionally positioned at an index (upstream parity).
@@ -900,30 +981,41 @@ class AnkiWrapper:
                 count += 1
         return count
 
-    def add_note(self, note: JsonObject) -> int | None:
-        model_name = note.get("modelName", "")
-        if not isinstance(model_name, str):
-            return None
-        notetype = self._get_model_by_name(model_name)
-        if not notetype:
-            return None
-        deck_name = note.get("deckName", "Default")
-        if not isinstance(deck_name, str):
-            deck_name = "Default"
-        deck_id = cast(DeckId, self.col.decks.id(deck_name))
-        new_note = Note(self.col, notetype)
-        fields = note.get("fields", {})
-        if isinstance(fields, dict):
-            for field_name, value in fields.items():
-                new_note[field_name] = str(value) if value is not None else ""
-        tags = note.get("tags")
-        if isinstance(tags, list):
-            new_note.tags = [str(t) for t in tags]
-        self.col.add_note(new_note, deck_id)
+    def add_note(self, note: JsonObject) -> int:
+        """Add a note, raising upstream's errors when it cannot be created.
+
+        Applies the same checks as canAddNote (missing model or deck, empty
+        or duplicate note), then stores attachments, so a rejected note
+        leaves no media behind.
+        """
+        self._create_note_for_validation(note)
+        new_note = self._build_note(note)
+        self._add_attachments(new_note, note)
+        deck_id = self.col.decks.id_for_name(cast(str, note["deckName"]))
+        self.col.add_note(new_note, cast(DeckId, deck_id))
         return int(new_note.id)
 
-    def add_notes(self, notes: list[JsonObject]) -> list[int | None]:
-        return [self.add_note(note) for note in notes]
+    def add_notes(self, notes: list[JsonObject]) -> list[int]:
+        """Add all notes, or none of them (upstream parity).
+
+        On failure the notes already added are removed and the error is the
+        list of every note's message. Adding before reporting is what lets
+        duplicates within the batch be detected.
+        """
+        added: list[int] = []
+        errors: list[str] = []
+        for note in notes:
+            try:
+                added.append(self.add_note(note))
+            except ValueError as e:
+                errors.append(str(e))
+            except Exception:
+                self.delete_notes(added)
+                raise
+        if errors:
+            self.delete_notes(added)
+            raise ValueError(str(errors))
+        return added
 
     def can_add_note(self, note: JsonObject) -> bool:
         """Check whether a single note can be added (upstream parity)."""
@@ -944,37 +1036,87 @@ class AnkiWrapper:
         except Exception as e:
             return {"canAdd": False, "error": str(e)}
 
-    def _create_note_for_validation(self, note: JsonObject) -> Note:
-        model_name = note.get("modelName")
-        if not model_name or not isinstance(model_name, str):
-            raise Exception(f"model was not found: {model_name}")
-        notetype = self._get_model_by_name(model_name)
-        if not notetype:
-            raise Exception(f"model was not found: {model_name}")
-
-        deck_name = note.get("deckName")
-        if not deck_name or not isinstance(deck_name, str):
-            raise Exception(f"deck was not found: {deck_name}")
-        deck = self.col.decks.by_name(deck_name)
-        if not deck:
-            raise Exception(f"deck was not found: {deck_name}")
-
-        anki_note = Note(self.col, notetype)
-        nt = anki_note.note_type()
-        if nt is not None:
-            nt["did"] = deck["id"]
+    def _build_note(self, note: JsonObject) -> Note:
+        """Build an unsaved Note from a client's note object."""
+        anki_note = Note(self.col, self._get_model_or_raise(cast(str, note.get("modelName"))))
+        fields = note.get("fields")
+        if isinstance(fields, dict):
+            self._set_fields(anki_note, fields)
         tags = note.get("tags")
         if isinstance(tags, list):
             anki_note.tags = [str(t) for t in tags]
+        return anki_note
 
-        fields = note.get("fields", {})
-        if isinstance(fields, dict):
-            anki_keys = list(anki_note.keys())
-            anki_keys_lower = {k.lower(): k for k in anki_keys}
-            for name, value in fields.items():
-                target_key = anki_keys_lower.get(name.lower(), name)
-                if target_key in anki_note:
-                    anki_note[target_key] = str(value) if value is not None else ""
+    @staticmethod
+    def _resolve_fields(names: list[str], fields: JsonObject) -> dict[str, str]:
+        """Match client field names to model field names (upstream parity).
+
+        Exact names win over case-insensitive matches; unknown names are
+        ignored and null means an empty field.
+        """
+        names_lower = {name.lower(): name for name in names}
+        result: dict[str, str] = {}
+        for name, value in fields.items():
+            target = name if name in names else names_lower.get(name.strip().lower())
+            if target is None or (target != name and target in fields):
+                continue
+            result[target] = str(value) if value is not None else ""
+        return result
+
+    def _set_fields(self, note: Note, fields: JsonObject) -> None:
+        for name, value in self._resolve_fields(list(note.keys()), fields).items():
+            note[name] = value
+
+    def _add_attachments(self, note: Note, source: JsonObject, *, store: bool = True) -> None:
+        """Append a note object's audio/video/picture attachments to its fields.
+
+        Mirrors upstream: every attachment is stored like storeMediaFile
+        (except that an existing file is kept unless deleteExisting is set)
+        and referenced at the end of its target fields. An attachment that
+        cannot be stored doesn't fail the note; its error is written there
+        instead. store=False only adds the references, to validate a note
+        without downloading or writing anything.
+        """
+        for kind in ("audio", "video", "picture"):
+            entries = source.get(kind)
+            for entry in entries if isinstance(entries, list) else [entries]:
+                if not isinstance(entry, dict):
+                    continue
+                targets = entry.get("fields")
+                names = [str(t) for t in targets] if isinstance(targets, list) else [str(targets)]
+                try:
+                    content = self._attachment_reference(kind, entry, store)
+                except ValueError as e:
+                    content = html.escape(str(e), quote=False)
+                for name in self._resolve_fields(list(note.keys()), dict.fromkeys(names)):
+                    note[name] += content
+
+    def _attachment_reference(self, kind: str, entry: JsonObject, store: bool) -> str:
+        """Store an attachment and return its field markup ("" if skipHash matched)."""
+        filename: str | None = str(entry.get("filename") or "")
+        if store:
+            filename = self.store_media_file(
+                str(entry.get("filename") or ""),
+                str(entry.get("data") or ""),
+                str(entry.get("url") or ""),
+                str(entry.get("path") or ""),
+                cast(str | None, entry.get("skipHash")),
+                entry.get("deleteExisting") is True,
+            )
+        if filename is None:
+            return ""
+        if kind == "picture":
+            return f'<img src="{html.escape(filename)}">'
+        return f"[sound:{html.escape(filename)}]"
+
+    def _create_note_for_validation(self, note: JsonObject) -> Note:
+        anki_note = self._build_note(note)
+        self._add_attachments(anki_note, note, store=False)
+
+        deck_name = note.get("deckName")
+        deck = self.col.decks.by_name(deck_name) if isinstance(deck_name, str) else None
+        if not deck:
+            raise ValueError(f"deck was not found: {deck_name}")
 
         allow_duplicate = False
         duplicate_scope: str | None = None
@@ -988,7 +1130,7 @@ class AnkiWrapper:
                 if "allowDuplicate" in options:
                     allow_duplicate_val = options["allowDuplicate"]
                     if type(allow_duplicate_val) is not bool:
-                        raise Exception('option parameter "allowDuplicate" must be boolean')
+                        raise ValueError('option parameter "allowDuplicate" must be boolean')
                     allow_duplicate = allow_duplicate_val
                 if "duplicateScope" in options and isinstance(options["duplicateScope"], str):
                     duplicate_scope = options["duplicateScope"]
@@ -1002,14 +1144,14 @@ class AnkiWrapper:
                         if "checkChildren" in duplicate_scope_options:
                             check_children_val = duplicate_scope_options["checkChildren"]
                             if type(check_children_val) is not bool:
-                                raise Exception(
+                                raise ValueError(
                                     'option parameter "duplicateScopeOptions.checkChildren" must be boolean'
                                 )
                             duplicate_scope_check_children = check_children_val
                         if "checkAllModels" in duplicate_scope_options:
                             check_all_models_val = duplicate_scope_options["checkAllModels"]
                             if type(check_all_models_val) is not bool:
-                                raise Exception(
+                                raise ValueError(
                                     'option parameter "duplicateScopeOptions.checkAllModels" must be boolean'
                                 )
                             duplicate_scope_check_all_models = check_all_models_val
@@ -1024,14 +1166,14 @@ class AnkiWrapper:
         )
 
         if duplicate_or_empty == 1:
-            raise Exception("cannot create note because it is empty")
+            raise ValueError("cannot create note because it is empty")
         if duplicate_or_empty == 2:
             if allow_duplicate:
                 return anki_note
-            raise Exception("cannot create note because it is a duplicate")
+            raise ValueError("cannot create note because it is a duplicate")
         if duplicate_or_empty == 0:
             return anki_note
-        raise Exception("cannot create note for unknown reason")
+        raise ValueError("cannot create note for unknown reason")
 
     def _is_note_duplicate_or_empty_in_scope(
         self,
@@ -1096,52 +1238,98 @@ class AnkiWrapper:
 
         return 0
 
+    def _get_note_or_raise(self, note_id: int) -> Note:
+        """Get a note by id, raising upstream's error if missing.
+
+        The error leaves out anki's raw NotFoundError text, which tells users
+        to "use the Check Database action" over a bad note id (E2E P3-2).
+        """
+        try:
+            return self.col.get_note(NoteId(note_id))
+        except NotFoundError as e:
+            raise ValueError(f"Note was not found: {note_id}") from e
+
     def update_note_fields(self, note: JsonObject) -> None:
         note_id = note.get("id")
         if not isinstance(note_id, int):
             raise ValueError("updateNoteFields requires an 'id' field")
-        try:
-            note_obj = self.col.get_note(NoteId(note_id))
-        except Exception as e:
-            raise ValueError(f"Note {note_id} not found: {e}") from e
+        note_obj = self._get_note_or_raise(note_id)
         fields = note.get("fields", {})
         if isinstance(fields, dict):
-            for field_name, value in fields.items():
-                note_obj[field_name] = str(value) if value is not None else ""
+            self._set_fields(note_obj, fields)
+        self._add_attachments(note_obj, note)
         self.col.update_note(note_obj)
 
     def update_note_tags(self, note_id: int, tags: list[str]) -> None:
         """Set a note's tags, replacing any existing ones."""
-        try:
-            note_obj = self.col.get_note(NoteId(note_id))
-        except Exception as e:
-            # Same clean wording as getNoteTags (E2E P3-2: the previous
-            # message embedded anki's raw NotFoundError text, telling users
-            # to "use the Check Database action" over a bad note id).
-            raise ValueError(f"Note was not found: {note_id}") from e
+        note_obj = self._get_note_or_raise(note_id)
         note_obj.tags = [str(t) for t in tags]
         self.col.update_note(note_obj)
 
     def update_note(self, note: JsonObject) -> None:
         """Update the fields and/or tags of an existing note.
 
-        Mirrors upstream Anki-Connect updateNote: fields are applied first
-        and are not rolled back if the tag update fails; a note with
-        neither fields nor tags fails.
+        Mirrors upstream Anki-Connect updateNote: given fields are patched,
+        given tags replace the existing set (an empty list clears it), and a
+        note with neither fields, attachments nor tags fails. Everything is
+        saved together, so a failure leaves the note unchanged.
         """
         note_id = note.get("id")
         if not isinstance(note_id, int):
             raise ValueError("updateNote requires an 'id' field")
         fields = note.get("fields")
         tags = note.get("tags")
-        field_map = fields if isinstance(fields, dict) else {}
-        tag_list = [str(t) for t in tags] if isinstance(tags, list) else []
-        if not field_map and not tag_list:
+        has_attachments = any(note.get(kind) for kind in ("audio", "video", "picture"))
+        if not fields and not has_attachments and not isinstance(tags, list):
             raise ValueError("updateNote requires 'fields' and/or 'tags'")
-        if field_map:
-            self.update_note_fields(note)
-        if tag_list:
-            self.update_note_tags(note_id, tag_list)
+        note_obj = self._get_note_or_raise(note_id)
+        if isinstance(fields, dict):
+            self._set_fields(note_obj, fields)
+        self._add_attachments(note_obj, note)
+        if isinstance(tags, list):
+            note_obj.tags = [str(t) for t in tags]
+        self.col.update_note(note_obj)
+
+    def update_note_model(
+        self, note_id: int, model_name: str, fields: dict[str, str], tags: list[str]
+    ) -> None:
+        """Change a note's model, replacing its fields and tags (upstream parity).
+
+        The note is reassigned directly instead of through anki's
+        change_notetype_of_notes(), because that marks the schema as modified
+        and so forces a one-way full sync. On a headless server a full sync
+        is resolved by downloading the remote collection, which would undo
+        the change along with everything else not synced yet.
+
+        Cards keep their scheduling and are matched to the new model's
+        templates by position. update_note() creates the missing ones; those
+        beyond the last template are removed here, as nothing can render them.
+        """
+        if not fields:
+            raise ValueError("Fields must be provided as a dictionary")
+        note = self._get_note_or_raise(note_id)
+        model = self._get_model_by_name(model_name)
+        if model is None:
+            raise ValueError(f"Model '{model_name}' not found")
+        names = [cast(str, f["name"]) for f in self._model_fields(model)]
+        values = self._resolve_fields(names, cast(JsonObject, fields))
+        note.mid = NotetypeId(model["id"])
+        note.fields = [values.get(name, "") for name in names]
+        note.tags = list(tags)
+        self.col.update_note(note)
+
+        if model["type"] == MODEL_CLOZE:
+            return
+        cards = note.cards()
+        kept = [card for card in cards if card.ord < len(self._model_templates(model))]
+        extra = [card for card in cards if card not in kept]
+        if extra and not kept:
+            # Never drop a note's only card: it carries the review history.
+            card = extra.pop(0)
+            card.ord = 0
+            self.col.update_card(card)
+        if extra:
+            self.col.remove_cards_and_orphaned_notes([card.id for card in extra])
 
     def add_tags(self, notes: list[int], tags: str) -> None:
         self.col.tags.bulk_add([NoteId(n) for n in notes], tags)
@@ -1191,22 +1379,26 @@ class AnkiWrapper:
 
     def get_note_tags(self, note_id: int) -> list[str]:
         """Get a single note's tags, raising for a missing note (upstream parity)."""
-        try:
-            note = self.col.get_note(NoteId(note_id))
-        except NotFoundError as e:
-            raise ValueError(f"Note was not found: {note_id}") from e
-        return list(note.tags)
+        return list(self._get_note_or_raise(note_id).tags)
 
     def find_notes(self, query: str) -> list[int]:
-        return [int(n) for n in self.col.find_notes(query)]
+        try:
+            return [int(n) for n in self.col.find_notes(query)]
+        except SearchError as e:
+            raise ValueError(str(e)) from e
 
     def notes_info(self, notes: list[int]) -> list[JsonObject]:
+        """Get note details (upstream parity, without the desktop-only profile).
+
+        A missing note id yields an empty dict so the input and return lists
+        correspond, mirroring upstream AnkiConnect.
+        """
         result: list[JsonObject] = []
         for note_id in notes:
             try:
                 note = self.col.get_note(NoteId(note_id))
-            except Exception as e:
-                logger.debug("notes_info: skipping note %s: %s", note_id, e)
+            except NotFoundError:
+                result.append({})
                 continue
             model = self.col.models.get(note.mid)
             fields: dict[str, JsonObject] = {}
@@ -1220,9 +1412,23 @@ class AnkiWrapper:
                         "modelName": model["name"] if model else "",
                         "tags": list(note.tags),
                         "fields": fields,
+                        "mod": note.mod,
+                        "cards": [int(c) for c in note.card_ids()],
                     },
                 )
             )
+        return result
+
+    def notes_mod_time(self, notes: list[int]) -> list[JsonObject]:
+        """Get note modification timestamps, {} for a missing note (upstream parity)."""
+        result: list[JsonObject] = []
+        for note_id in notes:
+            try:
+                note = self.col.get_note(NoteId(note_id))
+            except NotFoundError:
+                result.append({})
+                continue
+            result.append(cast(JsonObject, {"noteId": int(note.id), "mod": note.mod}))
         return result
 
     def delete_notes(self, notes: list[int]) -> None:
@@ -1243,59 +1449,82 @@ class AnkiWrapper:
                 self.col.models.remove(NotetypeId(model["id"]))
 
     def find_cards(self, query: str) -> list[int]:
-        return [int(c) for c in self.col.find_cards(query)]
+        try:
+            return [int(c) for c in self.col.find_cards(query)]
+        except SearchError as e:
+            raise ValueError(str(e)) from e
 
     def cards_to_notes(self, cards: list[int]) -> list[int]:
-        note_ids: set[int] = set()
-        for c in cards:
-            card = self.col.get_card(CardId(c))
-            if card:
-                note_ids.add(int(card.nid))
-        return list(note_ids)
+        """Get the distinct notes of cards in input order, skipping missing cards."""
+        note_ids: list[int] = []
+        for card_id in cards:
+            try:
+                note_id = int(self.col.get_card(CardId(card_id)).nid)
+            except NotFoundError:
+                continue
+            if note_id not in note_ids:
+                note_ids.append(note_id)
+        return note_ids
 
-    def cards_info(self, cards: list[int]) -> list[JsonObject]:
+    def _next_reviews(self, card_id: int) -> list[str]:
+        """Get the interval labels of a card's four answer buttons."""
+        backend = self.col._backend  # pyright: ignore[reportPrivateUsage]
+        states = backend.get_scheduling_states(card_id)
+        return [without_unicode_isolation(s) for s in backend.describe_next_states(states)]
+
+    def cards_info(self, cards: list[int], fields: list[str] | None = None) -> list[JsonObject]:
+        """Get card details (upstream parity).
+
+        fields limits the reply to some of its keys, which also skips the
+        rendering and interval prediction when those are not requested. A
+        missing card id yields an empty dict so the input and return lists
+        correspond.
+        """
+        wanted = None if fields is None else set(fields)
+        rendered = wanted is None or not wanted.isdisjoint(("question", "answer"))
+        predicted = wanted is None or "nextReviews" in wanted
         result: list[JsonObject] = []
         for card_id in cards:
             try:
                 card = self.col.get_card(CardId(card_id))
-            except Exception as e:
-                logger.debug("cards_info: skipping card %s: %s", card_id, e)
+            except NotFoundError:
+                result.append({})
                 continue
             note = card.note()
             model = self.col.models.get(note.mid)
-            fields: dict[str, JsonObject] = {}
+            note_fields: dict[str, JsonObject] = {}
             for i, (name, value) in enumerate(note.items()):
-                fields[name] = {"value": value, "order": i}
-            result.append(
-                cast(
-                    JsonObject,
-                    {
-                        "cardId": int(card.id),
-                        "fields": fields,
-                        "fieldOrder": card.ord,
-                        "question": card.q(reload=True),  # type: ignore[union-attr]
-                        "answer": card.a(),  # type: ignore[union-attr]
-                        "modelName": model["name"] if model else "",
-                        "ord": card.ord,
-                        "deckName": self.col.decks.name(card.did),
-                        "css": model["css"] if model else "",
-                        # Upstream's wire name for the ease factor (10x the
-                        # ease percentage); "ease" is kept as a legacy alias
-                        # for this server's existing clients (E2E P3-1).
-                        "factor": card.factor,
-                        "ease": card.factor,
-                        "interval": card.ivl,
-                        "note": int(note.id),
-                        "type": card.type,
-                        "queue": card.queue,
-                        "due": card.due,
-                        "reps": card.reps,
-                        "lapses": card.lapses,
-                        "left": card.left,
-                        "mod": card.mod,
-                    },
-                )
-            )
+                note_fields[name] = {"value": value, "order": i}
+            info: dict[str, Any] = {
+                "cardId": int(card.id),
+                "fields": note_fields,
+                "fieldOrder": card.ord,
+                "question": card.question(reload=True) if rendered else "",
+                "answer": card.answer() if rendered else "",
+                "modelName": model["name"] if model else "",
+                "ord": card.ord,
+                "deckName": self.col.decks.name(card.did),
+                "css": model["css"] if model else "",
+                # Upstream's wire name for the ease factor (10x the
+                # ease percentage); "ease" is kept as a legacy alias
+                # for this server's existing clients (E2E P3-1).
+                "factor": card.factor,
+                "ease": card.factor,
+                "interval": card.ivl,
+                "note": int(note.id),
+                "type": card.type,
+                "queue": card.queue,
+                "due": card.due,
+                "reps": card.reps,
+                "lapses": card.lapses,
+                "left": card.left,
+                "mod": card.mod,
+                "nextReviews": self._next_reviews(card_id) if predicted else [],
+                "flags": card.flags,
+            }
+            if wanted is not None:
+                info = {key: value for key, value in info.items() if key in wanted}
+            result.append(cast(JsonObject, info))
         return result
 
     def cards_mod_time(self, cards: list[int]) -> list[JsonObject]:
@@ -1337,85 +1566,58 @@ class AnkiWrapper:
             raise ValueError(f"Card was not found: {card}") from e
         return anki_card.queue == -1
 
-    def are_suspended(self, cards: list[int]) -> list[bool]:
-        result: list[bool] = []
+    def are_suspended(self, cards: list[int]) -> list[bool | None]:
+        """Check whether cards are suspended, None for missing ids (upstream parity)."""
+        result: list[bool | None] = []
         for c in cards:
             try:
                 card = self.col.get_card(CardId(c))
-            except Exception:
-                result.append(False)
+            except NotFoundError:
+                result.append(None)
                 continue
             result.append(card.queue == -1)
         return result
 
     def are_due(self, cards: list[int]) -> list[bool]:
-        result: list[bool] = []
-        for c in cards:
-            try:
-                card = self.col.get_card(CardId(c))
-            except Exception:
-                result.append(False)
-                continue
-            if card.queue in (1, 3):
-                result.append(True)
-            elif card.queue == 2:
-                result.append(card.due <= 0)
-            else:
-                result.append(False)
-        return result
+        """Check whether cards are new or due, False for missing ids.
+
+        Asks anki's own search: a review card's `due` is a day number counted
+        from the collection's creation and a learning card's is a timestamp,
+        so neither can be judged from the card alone.
+        """
+        if not cards:
+            return []
+        ids = ",".join(str(c) for c in cards)
+        due = set(self.find_cards(f"cid:{ids} (is:new or is:due)"))
+        return [c in due for c in cards]
 
     def get_intervals(self, cards: list[int], complete: bool = False) -> list[Any]:
+        """Get review intervals from the review log (upstream parity).
+
+        Each entry is the latest interval, or with complete the list of all
+        of them, oldest first: positive values are days and negative ones
+        seconds. New cards yield 0 in both modes and missing ids None. A card
+        without a review log yields its current interval ([] with complete).
+        """
+        db = self.col.db
+        if db is None:
+            return [None for _ in cards]
         result: list[Any] = []
         for card_id in cards:
             try:
                 card = self.col.get_card(CardId(card_id))
-            except Exception:
+            except NotFoundError:
                 result.append(None)
                 continue
+            if card.type == CARD_TYPE_NEW:
+                result.append(0)
+                continue
+            intervals = db.list("select ivl from revlog where cid = ? order by id", card_id)
             if complete:
-                last_interval = self._last_interval_from_revlog(card_id)
-                result.append(
-                    cast(
-                        JsonObject,
-                        {
-                            "interval": card.ivl,
-                            # last_interval is the previous interval in days, sourced
-                            # from the most recent review log entry. Falls back to the
-                            # current interval when there is no review history (e.g.
-                            # a brand-new card).
-                            "last_interval": last_interval
-                            if last_interval is not None
-                            else card.ivl,
-                            "is_learning": card.queue in (1, 3),
-                            "is_mature": card.ivl >= 21,
-                        },
-                    )
-                )
+                result.append(intervals)
             else:
-                result.append(card.ivl)
+                result.append(intervals[-1] if intervals else card.ivl)
         return result
-
-    def _last_interval_from_revlog(self, card_id: int) -> int | None:
-        """Return the previous interval (days) from the review log, or None
-        if there is no review history.
-
-        Anki's revlog entries record the interval *resulting* from each
-        review. The 'previous interval' is therefore the interval of the
-        second-to-most-recent entry (the most recent entry's interval is
-        the current interval). For a single review, there is no previous
-        interval and we return 0 (matching the AnkiConnect convention).
-        """
-        try:
-            stats = self.col.card_stats_data(CardId(card_id))
-        except Exception:
-            return None
-        entries = list(stats.revlog)
-        if not entries:
-            return None
-        if len(entries) == 1:
-            return 0
-        previous = entries[-2]
-        return int(previous.interval)
 
     def answer_cards(self, answers: list[JsonObject]) -> list[bool]:
         """Answer cards with the given ease (1=Again, 2=Hard, 3=Good, 4=Easy).
@@ -1442,7 +1644,8 @@ class AnkiWrapper:
     def forget_cards(self, cards: list[int]) -> None:
         """Hard-reset cards back to new, clearing all scheduling state.
 
-        Mirrors upstream AnkiConnect's raw SQL; missing ids are a no-op.
+        Mirrors upstream AnkiConnect's raw SQL; missing ids are a no-op. mod
+        and usn mark the cards as changed, or the next sync would skip them.
         """
         db = self.col.db
         if db is None:
@@ -1451,15 +1654,30 @@ class AnkiWrapper:
         db.execute(
             # S608 is a false positive: only '?' placeholders are interpolated,
             # the card ids themselves are bound as parameters.
-            "update cards set type=0, queue=0, left=0, ivl=0, due=0, odue=0, factor=0"  # noqa: S608
-            f" where id in ({placeholders})",
+            "update cards set type=0, queue=0, left=0, ivl=0, due=0, odue=0, factor=0,"  # noqa: S608
+            f" mod=?, usn=? where id in ({placeholders})",
+            int(time.time()),
+            self.col.usn(),
             *cards,
         )
+
+    def set_due_date(self, cards: list[int], days: str) -> bool:
+        """Set due dates using Anki's days syntax (upstream parity).
+
+        "0" is today, "1!" tomorrow with the interval reset to one day, and
+        "3-7" a random day in that range. New cards become review cards.
+        """
+        try:
+            self.col.sched.set_due_date([CardId(c) for c in cards], days)
+        except InvalidInput as e:
+            raise ValueError(f"Invalid days: {days!r}") from e
+        return True
 
     def relearn_cards(self, cards: list[int]) -> None:
         """Move cards into the relearning state (learning queue).
 
-        Mirrors upstream AnkiConnect's raw SQL; missing ids are a no-op.
+        Mirrors upstream AnkiConnect's raw SQL; missing ids are a no-op. mod
+        and usn mark the cards as changed, or the next sync would skip them.
         """
         db = self.col.db
         if db is None:
@@ -1468,8 +1686,10 @@ class AnkiWrapper:
         db.execute(
             # S608 is a false positive: only '?' placeholders are interpolated,
             # the card ids themselves are bound as parameters.
-            f"update cards set type={CARD_TYPE_RELEARNING}, queue={QUEUE_TYPE_LRN}"  # noqa: S608
-            f" where id in ({placeholders})",
+            f"update cards set type={CARD_TYPE_RELEARNING}, queue={QUEUE_TYPE_LRN},"  # noqa: S608
+            f" mod=?, usn=? where id in ({placeholders})",
+            int(time.time()),
+            self.col.usn(),
             *cards,
         )
 
@@ -1708,11 +1928,22 @@ class AnkiWrapper:
         path = os.path.join(self.col.media.dir(), pattern)  # noqa: PTH118
         return [os.path.basename(p) for p in glob.glob(path)]  # noqa: PTH119, PTH207
 
-    def store_media_file(self, filename: str, data: str, url: str = "", path: str = "") -> None:
+    def store_media_file(
+        self,
+        filename: str,
+        data: str,
+        url: str = "",
+        path: str = "",
+        skip_hash: str | None = None,
+        delete_existing: bool = True,
+    ) -> str | None:
         """Store media from base64 data, a URL, or a server-side file path.
 
         Mirrors upstream Anki-Connect: exactly one source must be provided,
-        with data taking precedence over url and path.
+        with data taking precedence over url and path. Returns the name the
+        file was stored under, or None if its MD5 equals skip_hash and it
+        was not stored. An existing file is replaced; without delete_existing
+        anki stores different content under a new name instead.
         """
         if data:
             file_data = base64.b64decode(data)
@@ -1725,7 +1956,14 @@ class AnkiWrapper:
                 raise ValueError(f"Cannot read media file at {path}: {error}") from error
         else:
             raise ValueError("One of data, url or path is required")
-        self.col.media.write_data(filename, file_data)
+        if skip_hash and hashlib.md5(file_data, usedforsecurity=False).hexdigest() == skip_hash:
+            return None
+        filename = self._sanitize_media_filename(filename)
+        if not filename:
+            raise ValueError("A valid filename is required")
+        if delete_existing and self.col.media.have(filename):
+            self.col.media.trash_files([filename])
+        return self.col.media.write_data(filename, file_data)
 
     @staticmethod
     def _download_media(url: str) -> bytes:
@@ -1772,12 +2010,39 @@ class AnkiWrapper:
     def delete_media_file(self, filename: str) -> None:
         self.col.media.trash_files([self._sanitize_media_filename(filename)])
 
-    def import_package(self, path: str) -> JsonObject:
-        return cast(JsonObject, self.col.import_anki_package(path))  # type: ignore[call-arg]
+    def import_package(self, path: str) -> bool:
+        """Import an .apkg file with its scheduling (upstream parity).
 
-    def export_package(self, deck: str, path: str, include_sched: bool = False) -> None:
-        deck_id = cast(DeckId, self.col.decks.id(deck))
-        self.col.export_anki_package(path, deck_id, include_sched)  # type: ignore[call-arg]
+        Like upstream, a relative path is relative to the media directory.
+        """
+        package = Path(self.col.media.dir()) / path
+        if not package.is_file():
+            raise ValueError(f"Cannot read package at {path}")
+        self.col.import_anki_package(
+            ImportAnkiPackageRequest(
+                package_path=str(package),
+                options=ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True),
+            )
+        )
+        return True
+
+    def export_package(self, deck: str, path: str, include_sched: bool = False) -> bool:
+        """Export a deck to an .apkg file; False for a missing deck (upstream parity)."""
+        deck_id = self.col.decks.id_for_name(deck)
+        if not deck_id:
+            return False
+        self.col.export_anki_package(
+            out_path=path,
+            options=ExportAnkiPackageOptions(
+                with_scheduling=include_sched,
+                with_deck_configs=include_sched,
+                with_media=True,
+                # The older format, which every Anki version can import.
+                legacy=True,
+            ),
+            limit=DeckIdLimit(deck_id),
+        )
+        return True
 
     def sync_status(
         self,

@@ -51,6 +51,7 @@ def main() -> int:
         ans1 = c.ok("answerCards", {"answers": [{"cardId": c1, "ease": 3}]})
         ans2 = c.ok("answerCards", {"answers": [{"cardId": c2, "ease": 1}]})
         check("FX-02", ans1 == [True] and ans2 == [True], f"answerCards: {ans1}, {ans2}")
+        c.create_deck("Stats::Child")
         c.add_note("Stats::Child", "stats-C1", "back-C1")
         c3_list = c.find_cards('deck:"Stats::Child" Front:"stats-C1"')
         check("FX-03", len(c3_list) == 1, f"child cards: {c3_list}")

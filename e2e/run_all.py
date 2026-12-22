@@ -4,8 +4,8 @@
 Usage:
     python3 e2e/run_all.py [BASE_URL]        # default http://localhost:8765
 
-Runs the six topic suites sequentially (scheduling, reads, tags,
-revlog_stats, models, meta) against the same server. The suites use
+Runs the seven topic suites sequentially (scheduling, reads, tags,
+revlog_stats, models, notes, meta) against the same server. The suites use
 disjoint fixture names, so they coexist on one collection; review-count
 assertions are relative by design.
 
@@ -29,6 +29,7 @@ SUITES = [
     "suite_tags.py",
     "suite_revlog_stats.py",
     "suite_models.py",
+    "suite_notes.py",
     "suite_meta.py",
 ]
 

@@ -17,9 +17,10 @@ and point the suites at it.
   | `suite_tags.py` | `replaceTags`, `replaceTagsInAllNotes`, `clearUnusedTags`, `getNoteTags`, `updateNoteTags` |
   | `suite_revlog_stats.py` | `cardReviews`, `getReviewsOfCards`, `getLatestReviewID`, review counts, `insertReviews`, `getDeckStats`, `getCollectionStatsHTML` |
   | `suite_models.py` | `modelField*`, `modelTemplate*`, `findAndReplaceInModels` |
+  | `suite_notes.py` | `addNote`, `addNotes`, `notesInfo`, `updateNote`, `updateNoteModel`, `createModel`, `deleteDecks`, `storeMediaFile` as a note-sync client uses them |
   | `suite_meta.py` | `apiReflect`, `reloadCollection`, `requestPermission` + README/action-registry parity |
   | `suite_sync.py` | `sync`/`syncStatus`/`syncMedia` end-to-end against a real local `anki.syncserver` (topology commands in its module docstring) |
-- `run_all.py` — runs the six single-server suites sequentially against
+- `run_all.py` — runs the seven single-server suites sequentially against
   one server and aggregates the ledger totals.
 
 Case docs are inline: every case banner in a suite carries a `# Spec:`

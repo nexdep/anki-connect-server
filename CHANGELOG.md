@@ -6,7 +6,56 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- [Yanki](https://github.com/kitschpatrol/yanki) works against this server,
+  including note type changes and media.
+- 7 AnkiConnect actions: `updateNoteModel`, `notesModTime`, `setDueDate`,
+  `findModelsById`, `findModelsByName`, `canAddNoteWithErrorDetail` and
+  `guiCheckDatabase` (the only `gui*` action with a headless equivalent).
+  `updateNoteModel` leaves the schema unmodified: anki's own conversion forces
+  a full sync, which this server resolves by downloading, undoing the change.
+- `addNote`, `addNotes`, `updateNote` and `updateNoteFields` store `audio`,
+  `video` and `picture` attachments, which were silently ignored.
+- `notesInfo` returns `cards` and `mod` and accepts a `query`; `cardsInfo`
+  returns `nextReviews` and `flags` and accepts a `fields` filter.
+- `storeMediaFile` accepts `deleteExisting` and `skipHash`.
+- MCP `add_note` accepts `allow_duplicate`.
+- E2E suite `suite_notes.py` for the note-sync workflow.
+
+### Changed
+These bring replies in line with upstream and can affect existing clients:
+- `addNote` fails for a missing model (was `null`), a missing deck (was
+  created), and empty or duplicate notes (were added, ignoring `options`).
+  Field names match case-insensitively and unknown ones are ignored (were an
+  HTTP 500). `addNotes` adds all notes or none. MCP `add_note` does the same.
+- `notesInfo` and `cardsInfo` return `{}` for a missing id instead of leaving
+  it out, so results line up with the request.
+- `getIntervals` returns intervals from the review log; with `complete` it
+  returns lists of them instead of objects.
+- `deleteDecks` requires `cardsToo: true`. Anki deletes the cards either way.
+- `createModel` fails for an existing name instead of adding a renamed model.
+- Model actions fail for a missing model instead of returning an empty result.
+- `storeMediaFile` returns the file name and replaces an existing file, which
+  was kept while the new content was stored under another name.
+- `retrieveMediaFile` and `getDeckConfig` return `false` for a missing file or
+  deck, and `areSuspended` returns `null` for a missing card.
+- `modelFieldsOnTemplates` lists only fields, without filters, conditionals
+  and `FrontSide`.
+
 ### Fixed
+- `deleteDecks` could delete notes from other decks: the deck name was used as
+  an unescaped search, so `A_B` also matched `AxB`.
+- `createModel` ignored `isCloze` and created a standard model.
+- `updateModelTemplates` applied each given template to all templates.
+- `updateNote` with an empty tag list failed instead of clearing the tags.
+- `importPackage`, `exportPackage` and `cloneDeckConfigId` always failed.
+- `setDeckConfigId`, `removeDeckConfigId` and `saveDeckConfig` return `false`
+  for a missing deck or options group.
+- `areDue` compared a day number with zero, so review cards were never due in
+  a collection older than a day.
+- Changes made by `forgetCards` and `relearnCards` were never synced.
+- Invalid searches and missing cards in `getDecks` and `cardsToNotes` are no
+  longer HTTP 500 errors.
 - `sync` reports a truthful collection outcome (issue #13): rslib's
   `sync_collection()` reports the *post-sync* `required`, which is always
   `no_changes` after a completed normal sync, so `merged` was unreachable and
