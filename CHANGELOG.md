@@ -16,8 +16,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a full sync, which this server resolves by downloading, undoing the change.
 - `addNote`, `addNotes`, `updateNote` and `updateNoteFields` store `audio`,
   `video` and `picture` attachments, which were silently ignored.
-- `notesInfo` returns `cards` and `mod` and accepts a `query`; `cardsInfo`
-  returns `nextReviews` and `flags` and accepts a `fields` filter.
+- `notesInfo` returns `mod` and accepts a `query`; `cardsInfo` returns
+  `nextReviews` and `flags` and accepts a `fields` filter.
 - `storeMediaFile` accepts `deleteExisting` and `skipHash`.
 - MCP `add_note` accepts `allow_duplicate`.
 - E2E suite `suite_notes.py` for the note-sync workflow.
@@ -56,6 +56,9 @@ These bring replies in line with upstream and can affect existing clients:
 - Changes made by `forgetCards` and `relearnCards` were never synced.
 - Invalid searches and missing cards in `getDecks` and `cardsToNotes` are no
   longer HTTP 500 errors.
+- `notesInfo` now returns the `cards` field — the ids of the note's cards
+  ([] for a cardless note), matching upstream AnkiConnect (issue #21).
+  Clients that resolve a note's deck through `cards` (e.g. Yanki) work again.
 - `sync` reports a truthful collection outcome (issue #13): rslib's
   `sync_collection()` reports the *post-sync* `required`, which is always
   `no_changes` after a completed normal sync, so `merged` was unreachable and

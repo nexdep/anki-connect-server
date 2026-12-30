@@ -1413,6 +1413,9 @@ class AnkiWrapper:
                         "tags": list(note.tags),
                         "fields": fields,
                         "mod": note.mod,
+                        # Upstream parity: card ids belonging to the note
+                        # (empty list for a cardless note). Clients like
+                        # Yanki resolve each note's deck through this.
                         "cards": [int(c) for c in note.card_ids()],
                     },
                 )
