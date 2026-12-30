@@ -1671,8 +1671,10 @@ class TestNoteHandlers:
             anki_wrapper.update_note_model(note_id, "Basic", fields, [])
 
             info = anki_wrapper.notes_info([note_id])[0]
-            assert len(info["cards"]) == 1
-            assert anki_wrapper.cards_info(info["cards"])[0]["ord"] == 0
+            assert info["cards"] == [second if only_second_card else first]
+            card = anki_wrapper.cards_info(info["cards"])[0]
+            assert card["ord"] == 0
+            assert card["interval"] == (7 if only_second_card else 0)
         assert anki_wrapper.col.fix_integrity()[1] is True
 
     @pytest.mark.asyncio

@@ -1313,23 +1313,22 @@ class AnkiWrapper:
             raise ValueError(f"Model '{model_name}' not found")
         names = [cast(str, f["name"]) for f in self._model_fields(model)]
         values = self._resolve_fields(names, cast(JsonObject, fields))
+        if model["type"] != MODEL_CLOZE:
+            # This comes first because update_note() generates the missing
+            # cards. Never drop a note's only card: it carries the review
+            # history.
+            cards = note.cards()
+            extra = [card for card in cards if card.ord >= len(self._model_templates(model))]
+            if extra and len(extra) == len(cards):
+                card = extra.pop(0)
+                card.ord = 0
+                self.col.update_card(card)
+            if extra:
+                self.col.remove_cards_and_orphaned_notes([card.id for card in extra])
         note.mid = NotetypeId(model["id"])
         note.fields = [values.get(name, "") for name in names]
         note.tags = list(tags)
         self.col.update_note(note)
-
-        if model["type"] == MODEL_CLOZE:
-            return
-        cards = note.cards()
-        kept = [card for card in cards if card.ord < len(self._model_templates(model))]
-        extra = [card for card in cards if card not in kept]
-        if extra and not kept:
-            # Never drop a note's only card: it carries the review history.
-            card = extra.pop(0)
-            card.ord = 0
-            self.col.update_card(card)
-        if extra:
-            self.col.remove_cards_and_orphaned_notes([card.id for card in extra])
 
     def add_tags(self, notes: list[int], tags: str) -> None:
         self.col.tags.bulk_add([NoteId(n) for n in notes], tags)
